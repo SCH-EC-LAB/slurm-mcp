@@ -1,0 +1,21 @@
+[project]
+name = "slurm-mcp"
+version = "0.1.0"
+description = "연구실 GPU 클러스터용 per-user stdio Slurm MCP 서버 (Claude가 SSH 직접점유 대신 Slurm 경유 제출)"
+requires-python = ">=3.10"
+dependencies = [
+    "fastmcp>=3,<4",
+]
+
+[project.scripts]
+slurm-mcp = "slurm_mcp.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["slurm_mcp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
