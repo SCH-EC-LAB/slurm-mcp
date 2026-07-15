@@ -3,8 +3,13 @@
 Claude(CLI)가 `claude mcp add`로 등록해 쓴다. 프로세스는 호출 사용자의 Unix
 신원으로 실행되므로 sbatch/scancel이 그 사용자 소유로 기록된다(특권 0).
 
-읽기 도구: get_queue, get_nodes, get_job_status, get_job_log(본인 로그 한정)
+읽기 도구: get_queue, gpu_availability, get_job_status, get_job_log(본인 로그 한정)
 파괴적 도구: submit_job(dry_run 지원), cancel_job — 매 호출 사람 승인 유도.
+
+submit_job은 원하는 GPU를 지정하면(gpu=a6000/pro6000/l40/any) 배치 두뇌가 실제
+가용 현황(Slurm GresUsed + :7777 nvidia-smi agent 교차확인)을 보고 자동 배정한다 —
+사용 중이면 정해진 순서로 failover(A6000→PRO6000), 전부 차 있으면 queue_if_full로
+큐 대기를 선택. partition= 을 명시하면 두뇌를 우회하는 고급(v1) 경로다.
 
 ⚠️ MCP 어노테이션/승인은 UX 힌트일 뿐 강제가 아니다(스펙). 실제 자원 강제는
 Slurm QOS/job_submit/lua의 몫이며 이 서버는 인체공학+감사+footgun 방지를 제공한다.
@@ -12,11 +17,12 @@ Slurm QOS/job_submit/lua의 몫이며 이 서버는 인체공학+감사+footgun 
 from __future__ import annotations
 
 import getpass
+import hashlib
 import os
 
 from fastmcp import FastMCP
 
-from . import parse, submit
+from . import availability, parse, placement, submit
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -29,10 +35,13 @@ mcp = FastMCP(
     instructions=(
         "연구실 GPU 클러스터의 Slurm 스케줄러 도구. GPU 작업은 노드에 직접 SSH로 "
         "들어가 실행하지 말고 반드시 이 도구로 Slurm에 제출하라(sbatch). 잡은 호출 "
-        f"사용자({USER}) 소유로 제출된다. 큐 확인=get_queue, 노드 가용=get_nodes, "
+        f"사용자({USER}) 소유로 제출된다. 큐 확인=get_queue, GPU 가용=gpu_availability, "
         "상태=get_job_status(job_id), 로그=get_job_log(job_id), 제출=submit_job, "
-        "취소=cancel_job. 제출 전 submit_job(dry_run=True)로 스크립트를 먼저 검토하라. "
-        "무백업 /data와 공유 홈에 파괴적(rm -rf 등) 작업을 넣지 말 것."
+        "취소=cancel_job. submit_job은 gpu=(a6000/pro6000/l40/any)로 원하는 GPU를 "
+        "지정하면 사용 중일 때 자동 failover(A6000→PRO6000)하고, 전부 차 있으면 "
+        "queue_if_full=True로 큐 대기를 선택한다. 제출 전 submit_job(dry_run=True)로 "
+        "스크립트를 먼저 검토하라. 무백업 /data와 공유 홈에 파괴적(rm -rf 등) 작업을 "
+        "넣지 말 것."
     ),
 )
 
@@ -40,9 +49,63 @@ READ = {"readOnlyHint": True}
 WRITE = {"readOnlyHint": False, "destructiveHint": True}
 CONFIRM = {"anthropic/requiresUserInteraction": True}
 
+# TOCTOU 재승인 캐시: dry_run 시점의 배치 결정을 프로세스(장수 stdio 세션)에 남겨,
+# dry_run=False 실제 제출 때 배치가 바뀌었으면 제출을 막고 재승인을 유도한다.
+# 값 = (decision, partition). 최근 순으로 최대 16개만 보관(무한 성장 방지).
+_PLACEMENT_CACHE: dict[str, tuple] = {}
+_PLACEMENT_CACHE_MAX = 16
+
 
 def _err(exc: Exception) -> dict:
     return {"error": str(exc), "hint": "이 노드가 submit host(slurmctld 접근)인지 확인하세요."}
+
+
+def _placement_key(command, script, gpu, gpus, time, mem, cpus, job_name,
+                   chdir, output, allow_failover, failover_scope, queue_if_full) -> str:
+    """두뇌 경로 파라미터의 안정 해시(dry_run·partition 제외 — 승인/제출이 같은 키를 가리켜야 함)."""
+    raw = repr((command, script, gpu, gpus, time, mem, cpus, job_name,
+                chdir, output, allow_failover, failover_scope, queue_if_full))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _cache_put(key: str, value: tuple) -> None:
+    _PLACEMENT_CACHE.pop(key, None)          # 재삽입으로 최근성(insertion order) 갱신
+    _PLACEMENT_CACHE[key] = value
+    while len(_PLACEMENT_CACHE) > _PLACEMENT_CACHE_MAX:
+        _PLACEMENT_CACHE.pop(next(iter(_PLACEMENT_CACHE)), None)
+
+
+def _base_payload(rr: submit.RenderResult, dry_run: bool) -> dict:
+    """render 결과 → v1 구조의 공통 payload(제출 경로·이스케이프 경로 공용)."""
+    return {
+        "dry_run": dry_run,
+        "resources": submit.resource_summary(rr),
+        "warnings": rr.warnings + [v.message for v in rr.violations if v.severity == "warn"],
+        "rejected": rr.rejected,
+        "rejections": [v.message for v in rr.violations if v.severity == "reject"],
+        "script": rr.script,
+    }
+
+
+def _run_sbatch(payload: dict, rr: submit.RenderResult) -> dict:
+    """LIMITER 확인 → sbatch 제출 → payload에 결과 반영. note는 호출측 책임."""
+    try:
+        LIMITER.check()
+    except RateLimited as e:
+        payload["error"] = str(e)
+        return payload
+    try:
+        r = run("sbatch", ["--parsable"], stdin=rr.script)
+    except SlurmUnavailable as e:
+        payload.update(_err(e))
+        return payload
+    if not r.ok:
+        payload["error"] = r.stderr.strip() or f"sbatch rc={r.rc}"
+        return payload
+    job_id = r.stdout.strip().split(";")[0].strip()
+    LIMITER.record(job_id)
+    payload.update(job_id=job_id, submitted=True)
+    return payload
 
 
 @mcp.tool(annotations=READ, description="현재 대기·실행 중인 Slurm 잡 큐를 조회한다. user/partition으로 필터 가능.")
@@ -64,18 +127,35 @@ def get_queue(user: str | None = None, partition: str | None = None, mine: bool 
     return {"count": len(jobs), "jobs": jobs}
 
 
-@mcp.tool(annotations=READ, description="파티션/노드의 가용 상태와 GPU(gres)를 조회한다.")
-def get_nodes(partition: str | None = None) -> dict:
-    args = ["-h", "-o", parse.SINFO_FMT]
-    if partition:
-        args += ["-p", partition]
+@mcp.tool(
+    annotations=READ,
+    description=("GPU 타입별/노드별 실제 가용(free) 현황. Slurm GresUsed와 각 노드 "
+                 "nvidia-smi agent(:7777)를 교차확인해 SSH 직접점유까지 반영한다."),
+)
+def gpu_availability(scope: str = "all") -> dict:
+    """GPU 가용 현황을 조회한다.
+
+    scope="all"(기본): 전체 노출 — l40(node-remote, 서울 WAN)까지 다 보여준다.
+    scope="asan": l40을 빼고 아산 로컬(a6000/pro6000)만.
+    읽기 도구라 기본이 all — **가시성이 목적**이라 기본 필터링하지 않는다(submit_job의
+    failover 기본 scope='asan'과는 다르다: 그쪽은 자동 배정 대상을 좁히는 것이고,
+    여기선 현황을 다 보여준다).
+    """
+    if scope not in ("all", "asan"):
+        return {"error": f"알 수 없는 scope='{scope}'. 'all'(전체) 또는 'asan'(아산 로컬만)."}
     try:
-        r = run("sinfo", args)
+        avail = availability.collect()
     except SlurmUnavailable as e:
         return _err(e)
-    if not r.ok:
-        return {"error": r.stderr.strip() or f"sinfo rc={r.rc}"}
-    return {"partitions": parse.parse_sinfo(r.stdout)}
+    if "error" in avail:
+        return avail
+    if scope == "asan":
+        avail = {
+            **avail,
+            "nodes": [n for n in avail["nodes"] if n.get("gpu_type") != "l40"],
+            "gpu_types": {k: v for k, v in avail["gpu_types"].items() if k != "l40"},
+        }
+    return avail
 
 
 @mcp.tool(annotations=READ, description="job_id로 잡 상태를 조회한다. 실행/대기 중이면 squeue, 완료면 sacct 또는 scontrol로 폴백.")
@@ -141,59 +221,140 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
 
 @mcp.tool(
     annotations=WRITE, meta=CONFIRM,
-    description=("GPU 잡을 Slurm에 제출한다(호출 사용자 소유). command로 간단히 감싸거나 "
-                 "script로 완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 "
-                 "생성될 스크립트+검증 결과만 반환하니 파괴적 제출 전에 먼저 확인하라."),
+    description=("GPU 잡을 Slurm에 제출한다(호출 사용자 소유). gpu=(a6000/pro6000/l40/any)로 "
+                 "원하는 GPU를 지정하면 배치 두뇌가 실제 가용 현황을 보고 자동 배정하고, 사용 "
+                 "중이면 자동 failover(A6000→PRO6000)한다. 전부 차 있으면 제출하지 않고 알리며 "
+                 "queue_if_full=True면 큐 대기로 제출한다. command로 간단히 감싸거나 script로 "
+                 "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
+                 "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
+                 "명시하면 배치 두뇌를 우회하는 고급 경로(gpus=0 CPU-only 허용)다."),
 )
 def submit_job(
     command: str | None = None,
     script: str | None = None,
-    partition: str | None = None,
-    gpus: int = 0,
+    gpu: str = "a6000",
+    gpus: int = 1,
     time: str | None = None,
     mem: str | None = None,
     cpus: int | None = None,
     job_name: str | None = None,
     chdir: str | None = None,
     output: str | None = None,
+    allow_failover: bool = True,
+    failover_scope: str = "asan",
+    queue_if_full: bool = False,
+    partition: str | None = None,   # 고급: 지정 시 배치 두뇌 우회(v1 경로), gpus=0 허용
     dry_run: bool = False,
 ) -> dict:
+    # 1) 이스케이프 경로: partition 명시 → 배치 두뇌·occupancy·캐시 없이 v1 그대로.
+    if partition is not None:
+        spec = submit.SubmitSpec(
+            command=command, script=script, partition=partition, gpus=gpus, time=time,
+            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output,
+        )
+        rr = submit.render(spec, HOME)
+        payload = _base_payload(rr, dry_run)
+        if rr.rejected:
+            payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고."
+            return payload
+        if dry_run:
+            payload["note"] = "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출하세요."
+            return payload
+        _run_sbatch(payload, rr)
+        if payload.get("submitted"):
+            jid = payload["job_id"]
+            payload["note"] = (f"제출됨(partition={partition}). get_job_status('{jid}')로 상태, "
+                               f"get_job_log('{jid}')로 로그 확인.")
+        return payload
+
+    # 2) 두뇌 경로는 GPU 잡 전용(조용한 보정 금지 — 명시 요청을 묵살하지 않음).
+    if gpus < 1:
+        return {"error": "배치 경로는 GPU 잡 전용(gpus>=1). CPU-only는 partition= 지정으로 우회하세요."}
+
+    # 3) 실제 가용 현황 수집.
+    try:
+        avail = availability.collect()
+    except SlurmUnavailable as e:
+        return _err(e)
+    if "error" in avail:
+        avail.setdefault("hint", "이 노드가 submit host(slurmctld 접근)인지 확인하세요.")
+        return avail
+    occupancy = avail["gpu_types"]
+
+    # 4) 배치 결정(순수 두뇌).
+    plc = placement.decide(
+        gpu=gpu, gpus=gpus, allow_failover=allow_failover,
+        failover_scope=failover_scope, queue_if_full=queue_if_full, nodes=avail["nodes"],
+    )
+
+    # 5) 결정 분기.
+    if plc["decision"] in ("invalid", "infeasible"):
+        return {"error": plc["reason"], "placement": plc, "occupancy": occupancy,
+                "availability_warnings": avail["warnings"]}
+    if plc["decision"] == "none":
+        return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
+                "availability_warnings": avail["warnings"],
+                "hint": "대기하려면 queue_if_full=True로 다시 호출"}
+
+    # 6) L40 /data 가드: node-remote은 /data 미마운트 + WAN → /data 참조 잡 배치 불가.
+    if plc["gpu_type"] == "l40":
+        for val in (chdir, output, command, script):
+            if val and "/data" in val:
+                return {"error": ("L40(node-remote)은 /data 미마운트 + WAN(≈11MB/s) — /data를 "
+                                  "참조하는 잡은 배치 불가. 경로를 홈으로 바꾸거나 다른 GPU를 "
+                                  "지정하세요."),
+                        "placement": plc, "occupancy": occupancy,
+                        "availability_warnings": avail["warnings"]}
+
+    # 7) 결정된 partition으로 렌더(blast-radius 검증은 v1 그대로 재사용).
     spec = submit.SubmitSpec(
-        command=command, script=script, partition=partition, gpus=gpus, time=time,
+        command=command, script=script, partition=plc["partition"], gpus=gpus, time=time,
         mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output,
     )
     rr = submit.render(spec, HOME)
-    payload = {
-        "dry_run": dry_run,
-        "resources": submit.resource_summary(rr),
-        "warnings": rr.warnings + [v.message for v in rr.violations if v.severity == "warn"],
-        "rejected": rr.rejected,
-        "rejections": [v.message for v in rr.violations if v.severity == "reject"],
-        "script": rr.script,
-    }
+
+    # 8) payload 조립(v1 구조 + 배치 확장).
+    payload = _base_payload(rr, dry_run)
+    payload.update(
+        requested_gpu=gpu, gpus=gpus, placement=plc,
+        failed_over=plc["failed_over"], queued=plc["queued"],
+        occupancy=occupancy, availability_warnings=avail["warnings"],
+    )
     if rr.rejected:
         payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고."
         return payload
+
+    # 9) TOCTOU 재승인 캐시.
+    key = _placement_key(command, script, gpu, gpus, time, mem, cpus, job_name,
+                         chdir, output, allow_failover, failover_scope, queue_if_full)
+    current = (plc["decision"], plc["partition"])
     if dry_run:
-        payload["note"] = "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출하세요."
+        _cache_put(key, current)
+        payload["note"] = "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출"
         return payload
-    try:
-        LIMITER.check()
-    except RateLimited as e:
-        payload["error"] = str(e)
-        return payload
-    try:
-        r = run("sbatch", ["--parsable"], stdin=rr.script)
-    except SlurmUnavailable as e:
-        payload.update(_err(e))
-        return payload
-    if not r.ok:
-        payload["error"] = r.stderr.strip() or f"sbatch rc={r.rc}"
-        return payload
-    job_id = r.stdout.strip().split(";")[0].strip()
-    LIMITER.record(job_id)
-    payload.update(job_id=job_id, submitted=True,
-                   note=f"제출됨. get_job_status('{job_id}')로 상태, get_job_log('{job_id}')로 로그 확인.")
+    cached = _PLACEMENT_CACHE.get(key)
+    if cached is not None and cached != current:
+        _cache_put(key, current)   # 현재값으로 갱신 → 재호출 시 일치하면 제출되는 재승인 루프
+        return {
+            "placement_changed": True,
+            "approved": cached,
+            "current": current,
+            "occupancy": occupancy,
+            "error": "dry_run 승인 시점과 배치 결정이 달라졌습니다. 새 결정을 확인하고 다시 호출하세요.",
+            "placement": plc,
+        }
+
+    # 10) 제출.
+    _run_sbatch(payload, rr)
+    if payload.get("submitted"):
+        _PLACEMENT_CACHE.pop(key, None)   # 승인 재사용 방지
+        jid = payload["job_id"]
+        if plc["decision"] == "queue":
+            summary = "전 후보 사용 중이라 큐 대기로 제출됨(PENDING) — 자리 나면 자동 실행."
+        else:
+            summary = plc["reason"]
+        payload["note"] = (f"{summary} get_job_status('{jid}')로 상태, "
+                           f"get_job_log('{jid}')로 로그 확인.")
     return payload
 
 

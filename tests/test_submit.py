@@ -88,6 +88,81 @@ def test_missing_command_and_script_rejected():
     assert rr.rejected
 
 
+def test_script_injects_partition_and_gres_from_placement():
+    user_script = "#!/bin/bash\nsrun python big_train.py\n"
+    rr = submit.render(_spec(script=user_script, partition="pro6000", gpus=2), HOME)
+    assert not rr.rejected
+    assert "#SBATCH --partition=pro6000" in rr.script
+    assert "#SBATCH --gres=gpu:2" in rr.script
+    assert "#SBATCH --nodes=1" in rr.script
+    assert rr.directives["partition"] == "pro6000"
+    assert rr.directives["gres"] == "gpu:2"
+    assert rr.directives["nodes"] == "1"
+
+
+def test_script_keeps_own_partition_and_warns_on_mismatch():
+    user_script = "#!/bin/bash\n#SBATCH --partition=l40\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, partition="a6000"), HOME)
+    assert rr.script.count("#SBATCH --partition=") == 1   # 중복 주입 안 함
+    assert rr.directives["partition"] == "l40"            # 스크립트 값이 유효값
+    assert any("l40" in w and "a6000" in w for w in rr.warnings)
+
+
+def test_script_gres_mismatch_warns():
+    user_script = "#!/bin/bash\n#SBATCH --gres=gpu:1\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, gpus=2), HOME)
+    assert rr.script.count("#SBATCH --gres=") == 1
+    assert rr.directives["gres"] == "gpu:1"
+    assert any("gres" in w for w in rr.warnings)
+
+
+def test_script_gres_typed_count_matches_no_warning():
+    # 타입 포함 표기 'gpu:a6000:2' 의 count 2 가 배치 결정 2 와 일치 → 경고 없음
+    user_script = "#!/bin/bash\n#SBATCH --gres=gpu:a6000:2\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, gpus=2), HOME)
+    assert rr.directives["gres"] == "gpu:a6000:2"
+    assert not any("gres" in w for w in rr.warnings)
+
+
+def test_script_short_partition_not_double_injected():
+    user_script = "#!/bin/bash\n#SBATCH -p a6000\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, partition="a6000"), HOME)
+    # -p short form 감지 → --partition 을 새로 주입하면 안 됨
+    assert "#SBATCH --partition=" not in rr.script
+    assert rr.script.count("#SBATCH -p ") == 1
+    assert rr.directives["partition"] == "a6000"
+    assert not any("partition" in w for w in rr.warnings)
+
+
+def test_script_explicit_nodes_respected():
+    user_script = "#!/bin/bash\n#SBATCH --nodes=2\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, gpus=2), HOME)
+    assert rr.script.count("#SBATCH --nodes=") == 1   # 존중, 주입 안 함
+    assert "#SBATCH --nodes=2" in rr.script
+
+
+def test_script_short_nodes_not_double_injected():
+    # -N short form 감지 → --nodes=1 을 새로 주입하면 안 됨
+    user_script = "#!/bin/bash\n#SBATCH -N 2\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, gpus=2), HOME)
+    assert "#SBATCH --nodes=" not in rr.script
+    assert rr.script.count("#SBATCH -N ") == 1
+
+
+def test_command_branch_injects_nodes():
+    rr = submit.render(_spec(command="python train.py", partition="a6000", gpus=2,
+                             time="1:00:00"), HOME)
+    assert "#SBATCH --nodes=1" in rr.script
+    assert rr.directives["nodes"] == "1"
+
+
+def test_script_partition_match_no_warning():
+    user_script = "#!/bin/bash\n#SBATCH --partition=a6000\nsrun python t.py\n"
+    rr = submit.render(_spec(script=user_script, partition="a6000", gpus=1), HOME)
+    assert not any("partition" in w for w in rr.warnings)
+    assert rr.directives["partition"] == "a6000"
+
+
 def test_rate_limiter():
     lim = SessionLimiter(max_per_minute=2)
     lim.check()

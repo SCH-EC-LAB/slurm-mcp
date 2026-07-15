@@ -7,6 +7,8 @@ US(0x1f) 제어문자라 파싱이 모호하지 않다.
 """
 from __future__ import annotations
 
+import re
+
 DELIM = "\x1f"
 
 # squeue -h -o "<SQUEUE_FMT>" 와 짝을 이룬다(server가 이 상수로 호출).
@@ -44,6 +46,74 @@ def parse_squeue(text: str) -> list[dict]:
 
 def parse_sinfo(text: str) -> list[dict]:
     return parse_delimited(text, SINFO_FIELDS)
+
+
+# sinfo -N -h -O "<SINFO_GRES_FMT>" 용 고정폭 포맷. GresUsed는 -o(%코드)로는
+# 노출되지 않고 -O(긴 이름) 로만 뽑을 수 있어 SINFO_FMT(-o, US 구분자)와 별도로 둔다.
+# 폭(문자수) = 콜론 뒤 숫자와 정확히 일치해야 슬라이스 오프셋이 맞는다.
+SINFO_GRES_FMT = "NodeHost:30,StateLong:20,Partition:25,Gres:80,GresUsed:80"
+
+# 각 컬럼의 [start:end) 오프셋. SINFO_GRES_FMT 폭을 그대로 누적한 값(30/20/25/80/80).
+_SINFO_GRES_SLICES = {
+    "node": slice(0, 30),
+    "state": slice(30, 50),
+    "partition": slice(50, 75),
+    "gres": slice(75, 155),
+    "gres_used": slice(155, 235),
+}
+
+# sinfo 상태 뒤에 붙는 노드플래그 기호(예: 'idle~', 'down*'). man sinfo 참고.
+_SINFO_STATE_FLAGS = "*~#!%$@^-"
+
+# gpu gres 항목 하나: 'gpu:1'(무타입), 'gpu:a6000:1', 'gpu:a6000:0(IDX:N/A)' 전부 매칭.
+# 타입 그룹이 콜론까지 포함해 통째로 optional이라 'gpu:2'에서 타입 없음으로
+# 정확히 빠지고(뒤에 (\d+)만 남김), 'gpu:a6000:1'에서는 콜론이 두 개라 optional
+# 그룹이 먼저 소비되지 않으면(타입 없음으로 건너뛰면) 남는 'a6000:1'의 선두가
+# 숫자가 아니라 \d+ 매칭이 실패해 자동으로 타입 있음 경로로 되돌아간다.
+_GPU_GRES_RE = re.compile(r"gpu(?::([A-Za-z0-9_.-]+))?:(\d+)")
+
+
+def parse_gpu_gres(gres: str) -> dict[str, int]:
+    """GRES 문자열에서 gpu 타입별 개수를 뽑는다.
+
+    'gpu:a6000:1' → {'a6000': 1}, 'gpu:a6000:0(IDX:N/A)' → {'a6000': 0}(IDX suffix
+    무시), 'gpu:rtxpro6000:2' → {'rtxpro6000': 2}, 'gpu:2'(타입 없음) → {'': 2},
+    '(null)'/''/'N/A' → {}. 콤마로 여러 gres(gpu 외 타입 포함)가 와도 'gpu:' 항목만
+    전부 수집한다(naive ':' split이 아니라 정규식 — IDX suffix 때문에 split이 위험).
+    """
+    gres = (gres or "").strip()
+    if not gres or gres in ("(null)", "N/A"):
+        return {}
+    out: dict[str, int] = {}
+    for m in _GPU_GRES_RE.finditer(gres):
+        gpu_type = m.group(1) or ""
+        out[gpu_type] = int(m.group(2))
+    return out
+
+
+def parse_sinfo_gres(text: str) -> list[dict]:
+    """`sinfo -N -h -O "<SINFO_GRES_FMT>"` 고정폭 출력을 파싱.
+
+    한 노드가 소속 파티션마다 1행씩 반복돼 나오는데, dedup은 이 함수의 몫이 아니라
+    (availability 판정 쪽에서 처리) 행을 그대로 반환한다. 빈 줄은 무시하고, 짧은
+    줄도 파이썬 슬라이스가 범위 초과에 안전해 예외 없이 관대하게 처리한다.
+    """
+    rows: list[dict] = []
+    for ln in text.splitlines():
+        if not ln.strip():
+            continue
+        state = ln[_SINFO_GRES_SLICES["state"]].strip().rstrip(_SINFO_STATE_FLAGS)
+        partition = ln[_SINFO_GRES_SLICES["partition"]].strip().rstrip("*")
+        gres_raw = ln[_SINFO_GRES_SLICES["gres"]].strip()
+        gres_used_raw = ln[_SINFO_GRES_SLICES["gres_used"]].strip()
+        rows.append({
+            "node": ln[_SINFO_GRES_SLICES["node"]].strip(),
+            "state": state,
+            "partition": partition,
+            "gres": parse_gpu_gres(gres_raw),
+            "gres_used": parse_gpu_gres(gres_used_raw),
+        })
+    return rows
 
 
 def parse_sacct(text: str) -> list[dict]:

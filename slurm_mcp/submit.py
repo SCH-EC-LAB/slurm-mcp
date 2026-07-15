@@ -90,6 +90,28 @@ def _has_directive(script: str, long_opt: str) -> bool:
     return bool(re.search(rf"^#SBATCH\s+{re.escape(long_opt)}\b", script, re.MULTILINE))
 
 
+def _gres_gpu_count(gres: str) -> int | None:
+    """--gres 값에서 GPU 개수를 관대하게 추출. 파싱 불가면 None.
+
+    sbatch 표기 규칙(name[:type][:count]) 기준으로 gpu 항목만 본다:
+    'gpu:2'→2, 'gpu:a6000:2'→2, 'gpu:a6000'→1(타입만·count 생략), 'gpu'→1.
+    콤마로 여러 자원이 붙어도 gpu 항목만 골라 센다.
+    """
+    for part in gres.split(","):
+        fields = part.strip().split(":")
+        if fields[0] != "gpu":
+            continue
+        if len(fields) == 1:            # 'gpu'
+            return 1
+        last = fields[-1]
+        if last.isdigit():              # '...:2' → 마지막이 count
+            return int(last)
+        if len(fields) == 2:            # 'gpu:a6000' → 타입만, count 생략=1
+            return 1
+        return None                     # 'gpu:type:x' 처럼 해석 불가
+    return None
+
+
 def _default_output(home: str, job_name: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", job_name or "job")
     return os.path.join(home, f"slurm-{safe}-%j.out")
@@ -143,6 +165,42 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
         if not _has_directive(spec.script, "--chdir") and not _has_directive(spec.script, "-D"):
             inject.append(f"#SBATCH --chdir={home}")
             directives["chdir"] = home
+        # --partition: 배치 결정을 존중(스크립트에 없으면 주입, 있으면 값 비교)
+        if not _has_directive(spec.script, "--partition") and not _has_directive(spec.script, "-p"):
+            if spec.partition:
+                inject.append(f"#SBATCH --partition={spec.partition}")
+                directives["partition"] = spec.partition
+        else:
+            m = re.search(r"^#SBATCH\s+(?:--partition=|-p\s+)(\S+)", spec.script, re.MULTILINE)
+            if m:
+                directives["partition"] = m.group(1)   # 실제 유효값=스크립트 값
+                if spec.partition and m.group(1) != spec.partition:
+                    warnings.append(
+                        f"스크립트의 --partition={m.group(1)}가 배치 결정({spec.partition})과 "
+                        f"다릅니다 — 스크립트 값이 우선됩니다")
+        # --gres: 배치 결정을 존중(gres는 short form 없음)
+        if not _has_directive(spec.script, "--gres"):
+            if spec.gpus and spec.gpus > 0:
+                inject.append(f"#SBATCH --gres=gpu:{int(spec.gpus)}")
+                directives["gres"] = f"gpu:{int(spec.gpus)}"
+        else:
+            m = re.search(r"^#SBATCH\s+--gres=(\S+)", spec.script, re.MULTILINE)
+            if m:
+                directives["gres"] = m.group(1)        # 실제 유효값=스크립트 값
+                if spec.gpus and spec.gpus > 0:
+                    cnt = _gres_gpu_count(m.group(1))
+                    if cnt is None:
+                        warnings.append(
+                            f"스크립트의 --gres={m.group(1)} 표기에서 GPU 수를 확인할 수 "
+                            f"없습니다 — 배치 결정({int(spec.gpus)} GPU)이 반영됐는지 직접 확인하세요")
+                    elif cnt != int(spec.gpus):
+                        warnings.append(
+                            f"스크립트의 --gres={m.group(1)}(GPU {cnt}개)가 배치 결정"
+                            f"({int(spec.gpus)}개)과 다릅니다 — 스크립트 값이 우선됩니다")
+        # --nodes: 멀티GPU는 단일 노드에 배치해야 하므로 누락 시 1로 고정
+        if not _has_directive(spec.script, "--nodes") and not _has_directive(spec.script, "-N"):
+            inject.append("#SBATCH --nodes=1")
+            directives["nodes"] = "1"
         # shebang 다음 줄에 삽입
         body = "\n".join(lines[1:])
         script = lines[0] + "\n" + "\n".join(inject) + ("\n" if inject else "") + body + "\n"
@@ -162,7 +220,9 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
               f"#SBATCH --job-name={job_name}",
               f"#SBATCH --time={t}",
               f"#SBATCH --output={out}",
-              f"#SBATCH --chdir={chdir}"]
+              f"#SBATCH --chdir={chdir}",
+              "#SBATCH --nodes=1"]   # 단일 노드 고정(멀티GPU는 한 노드에 있어야 함)
+        directives["nodes"] = "1"
         if spec.partition:
             sb.append(f"#SBATCH --partition={spec.partition}")
             directives["partition"] = spec.partition
@@ -190,6 +250,7 @@ def resource_summary(rr: RenderResult) -> dict:
     return {
         "partition": d.get("partition", "(default)"),
         "gres": d.get("gres", "none"),
+        "nodes": d.get("nodes", "(unset)"),
         "time": d.get("time", "(unset)"),
         "output": d.get("output", "(unset)"),
         "chdir": d.get("chdir", "(unset)"),
