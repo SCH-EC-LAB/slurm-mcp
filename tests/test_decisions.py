@@ -1,0 +1,202 @@
+"""판정 영속 로그(decisions.jsonl) 단위 테스트 — 정량지표 ③(c).
+
+로그 경로는 전부 `SLURM_MCP_DECISIONS_DIR`로 tmp에 격리한다(사용자 홈 오염 금지).
+`collect()`는 sinfo 실행과 agent HTTP를 monkeypatch로 막아 네트워크·클러스터 없이 돈다.
+"""
+from __future__ import annotations
+
+import json
+import os
+import stat
+from datetime import datetime, timezone
+
+import pytest
+
+from slurm_mcp import availability, decisions
+from slurm_mcp.slurmcmd import CmdResult
+
+
+def _sinfo_line(node: str, state: str, partition: str, gres: str, gres_used: str) -> str:
+    """SINFO_GRES_FMT(NodeHost:30,StateLong:20,Partition:25,Gres:80,GresUsed:80) 고정폭 한 줄."""
+    return f"{node:<30}{state:<20}{partition:<25}{gres:<80}{gres_used:<80}"
+
+
+def _agent(nvml_ok=True, busy=0, total=1):
+    gpus = [
+        {"gpu_idx": i, "name": "x", "util_pct": 0.0, "vram_used_gb": 0.5,
+         "vram_total_gb": 48.0, "vram_pct": 60.0 if i < busy else 1.0,
+         "temp_c": 40.0, "processes": [{"pid": 1}] if i < busy else []}
+        for i in range(total)
+    ]
+    return {"server": "x", "nvml_ok": nvml_ok, "gpus": gpus}
+
+
+@pytest.fixture()
+def decisions_dir(tmp_path, monkeypatch):
+    """로그 디렉토리를 tmp로 격리 + 관련 env를 결정론적으로 초기화."""
+    d = tmp_path / "slurm-mcp-home"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(d))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS", raising=False)
+    monkeypatch.delenv("SLURM_MCP_ALLOW_SLURM_ONLY", raising=False)
+    monkeypatch.delenv("SLURM_MCP_GPU_AGENTS", raising=False)
+    return d
+
+
+def _fake_cluster(monkeypatch, lines, agents_by_node):
+    """availability.run(sinfo)과 fetch_agent를 대체(네트워크·slurm 불필요)."""
+    monkeypatch.setattr(
+        availability, "run",
+        lambda binary, args, **kw: CmdResult(0, "\n".join(lines) + "\n", ""),
+    )
+    # agent_map은 노드명 → http://<node>:7777 유도 → URL에서 노드명을 되짚는다.
+    def fake_fetch(url):
+        node = url.removeprefix("http://").split(":")[0]
+        return agents_by_node.get(node)
+    monkeypatch.setattr(availability, "fetch_agent", fake_fetch)
+
+
+IDLE_A6000 = _sinfo_line("node-a", "idle", "a6000", "gpu:a6000:1", "gpu:a6000:0(IDX:N/A)")
+
+
+def _read_lines(path):
+    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+
+# --- (a) 정상 기록·스키마 -------------------------------------------------
+
+def test_writes_one_line_with_expected_schema(decisions_dir, monkeypatch):
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent(busy=0, total=1)})
+
+    result = availability.collect()
+    assert result["nodes"][0]["free"] == 1  # 기존 반환값 불변
+
+    records = _read_lines(decisions_dir / "decisions.jsonl")
+    assert len(records) == 1
+    rec = records[0]
+    assert set(rec) == {"ts", "event", "nodes", "warnings", "squatter_detected"}
+    assert rec["event"] == "availability"
+    assert rec["squatter_detected"] is False
+    assert rec["warnings"] == []
+    ts = datetime.fromisoformat(rec["ts"])
+    assert ts.tzinfo is not None and ts.utcoffset() == timezone.utc.utcoffset(None)
+
+    node = rec["nodes"][0]
+    assert node == {
+        "node": "node-a", "gpu_type": "a6000", "total": 1, "slurm_free": 1,
+        "free": 1, "state": "idle", "confidence": "both", "ssh_occupied": False,
+    }
+
+
+def test_dir_700_file_600(decisions_dir, monkeypatch):
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent()})
+    availability.collect()
+    assert stat.S_IMODE(decisions_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE((decisions_dir / "decisions.jsonl").stat().st_mode) == 0o600
+
+
+def test_appends_across_calls(decisions_dir, monkeypatch):
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent()})
+    availability.collect()
+    availability.collect()
+    assert len(_read_lines(decisions_dir / "decisions.jsonl")) == 2
+
+
+# --- (b) squatter 시나리오 -------------------------------------------------
+
+def test_squatter_detected_true_and_warning_captured(decisions_dir, monkeypatch):
+    # slurm used=0인데 agent가 busy=1 → SSH 직접점유 의심 → 노드 배제
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent(busy=1, total=1)})
+
+    result = availability.collect()
+    assert result["nodes"][0]["ssh_occupied"] is True
+    assert result["nodes"][0]["free"] == 0
+
+    rec = _read_lines(decisions_dir / "decisions.jsonl")[0]
+    assert rec["squatter_detected"] is True
+    assert rec["nodes"][0]["ssh_occupied"] is True
+    assert rec["nodes"][0]["free"] == 0
+    assert any("squatter" in w.lower() for w in rec["warnings"])
+
+
+def test_fail_closed_degradation_recorded_without_squatter(decisions_dir, monkeypatch):
+    # agent 무응답 → fail-closed 강등(free=0)이지만 squatter는 아님(구분 가능해야 함)
+    _fake_cluster(monkeypatch, [IDLE_A6000], {})  # fetch_agent → None
+    availability.collect()
+    rec = _read_lines(decisions_dir / "decisions.jsonl")[0]
+    assert rec["squatter_detected"] is False
+    assert rec["nodes"][0]["confidence"] == "none"
+    assert rec["nodes"][0]["free"] == 0
+
+
+# --- (c) env 끄기 ----------------------------------------------------------
+
+def test_env_switch_off_writes_nothing(decisions_dir, monkeypatch):
+    monkeypatch.setenv("SLURM_MCP_DECISIONS", "0")
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent(busy=1, total=1)})
+
+    result = availability.collect()
+    assert result["nodes"][0]["ssh_occupied"] is True  # 판정은 그대로
+    assert not decisions_dir.exists()  # 디렉토리조차 만들지 않는다
+
+
+def test_env_switch_other_values_stay_on(decisions_dir, monkeypatch):
+    monkeypatch.setenv("SLURM_MCP_DECISIONS", "1")
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent()})
+    availability.collect()
+    assert (decisions_dir / "decisions.jsonl").exists()
+
+
+# --- (d) 쓰기 실패에도 availability 정상 ------------------------------------
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                    reason="root는 읽기전용 디렉토리를 무시하고 써버린다")
+def test_readonly_parent_does_not_break_availability(tmp_path, monkeypatch):
+    parent = tmp_path / "readonly"
+    parent.mkdir()
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(parent / "nested"))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS", raising=False)
+    monkeypatch.delenv("SLURM_MCP_ALLOW_SLURM_ONLY", raising=False)
+    _fake_cluster(monkeypatch, [IDLE_A6000], {"node-a": _agent(busy=1, total=1)})
+
+    os.chmod(parent, 0o500)
+    try:
+        result = availability.collect()  # 예외 없이 정상 반환되어야 한다
+        assert result["nodes"][0]["ssh_occupied"] is True
+        assert result["nodes"][0]["free"] == 0
+        assert result["gpu_types"]["a6000"]["free"] == 0
+        assert any("squatter" in w.lower() for w in result["warnings"])
+        assert not (parent / "nested").exists()
+    finally:
+        os.chmod(parent, 0o700)  # tmp 정리를 위해 복구
+
+
+def test_log_decision_swallows_unserializable_payload(decisions_dir):
+    class Weird:
+        def __repr__(self):
+            return "<weird>"
+
+    decisions.log_decision("availability", {"nodes": [], "warnings": [Weird()],
+                                            "squatter_detected": False})
+    rec = _read_lines(decisions_dir / "decisions.jsonl")[0]
+    assert rec["warnings"] == ["<weird>"]  # default=str 폴백, 예외 없음
+
+
+def test_log_decision_never_raises_on_bad_dir(monkeypatch, tmp_path):
+    # 디렉토리 자리에 일반 파일이 있어 mkdir이 실패하는 경우
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a dir")
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(blocker))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS", raising=False)
+    decisions.log_decision("availability", {"nodes": [], "warnings": [],
+                                            "squatter_detected": False})
+    assert blocker.read_text() == "not a dir"
+
+
+# --- 기타: 판정이 없으면 기록도 없다 ----------------------------------------
+
+def test_sinfo_error_writes_nothing(decisions_dir, monkeypatch):
+    monkeypatch.setattr(availability, "run",
+                        lambda binary, args, **kw: CmdResult(1, "", "sinfo: boom"))
+    result = availability.collect()
+    assert "error" in result
+    assert not decisions_dir.exists()

@@ -28,7 +28,7 @@ import os
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import parse, placement
+from . import decisions, parse, placement
 from .slurmcmd import run
 
 AGENT_IDLE_VRAM_PCT = float(os.environ.get("SLURM_MCP_AGENT_IDLE_VRAM_PCT", "5"))
@@ -200,4 +200,10 @@ def collect() -> dict:
                 agents[future_to_node[fut]] = fut.result()
 
     allow_slurm_only = os.environ.get("SLURM_MCP_ALLOW_SLURM_ONLY") == "1"
-    return merge_free(rows, agents, allow_slurm_only=allow_slurm_only)
+    result = merge_free(rows, agents, allow_slurm_only=allow_slurm_only)
+    # 판정 영속화(정량지표 ③(c)): 노드 루프 밖에서 병합 판정 1건당 1줄. merge_free가
+    # 아니라 여기에 다는 이유 — merge_free는 순수 함수 계약이고, 실제 "게이트 발동"
+    # (gpu_availability 조회·submit_job 배치)은 전부 collect를 지난다. fail-silent라
+    # 아래 호출이 무슨 일이 있어도 반환값·경고를 바꾸지 않는다.
+    decisions.log_decision("availability", decisions.availability_payload(result))
+    return result

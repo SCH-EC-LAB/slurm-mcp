@@ -51,6 +51,23 @@ GPU 노드의 nvidia-smi agent(`:7777`)를 함께 본다 — 누군가 Slurm을 
 agent가 응답하지 않거나 nvml이 실패하면 **안전을 택해 free=0**(fail-closed)으로 본다.
 `SLURM_MCP_ALLOW_SLURM_ONLY=1`로 Slurm 정보만으로 완화 가능(단 SSH 점유 미확인 위험).
 
+## 판정 로그 (`~/.slurm-mcp/decisions.jsonl`)
+
+가용성 판정은 원래 호출자 응답으로만 나가고 사라졌다. 이제 **판정 1건당 JSONL 한 줄**을
+`~/.slurm-mcp/decisions.jsonl`에 덧붙인다(`gpu_availability` 조회와 `submit_job` 배치가
+모두 이 경로를 지난다). 목적은 정량지표 ③의 부수 지표 — **"우회 점유(SSH squatter) 때문에
+배치가 차단/강등된 횟수"** 를 사후에 셀 수 있게 하려는 것이다(설계
+`../docs/design/quant-metrics.md` §4-③(c)). 연속 감시가 아니라 **게이트 발동 기록**이라
+탐지 건수의 정본은 아니고, 봇 트랙과의 교차검증 재료다.
+
+```json
+{"ts": "2026-07-31T05:45:49.478352+00:00", "event": "availability", "nodes": [{"node": "node-a", "gpu_type": "a6000", "total": 1, "slurm_free": 1, "free": 0, "state": "idle", "confidence": "both", "ssh_occupied": true}], "warnings": ["node-a: SSH squatter 의심(agent busy=1 > slurm used=0) — 노드 전체를 배치 후보에서 제외, free=0."], "squatter_detected": true}
+```
+
+기록은 **fail-silent**다 — 디스크·퍼미션·NFS 문제로 못 써도 가용성 판정과 반환값은
+그대로다. 파일은 개인 홈(NFS 공유) 아래 디렉토리 700 / 파일 600으로 만들어지므로
+**borg 백업에 자동 편승**한다(별도 수집 경로 불필요). 끄려면 `SLURM_MCP_DECISIONS=0`.
+
 **TOCTOU 재승인.** `dry_run=True`로 확인한 배치 결정을 세션 프로세스에 캐시한다.
 이후 `dry_run=False` 실제 제출 시 (다른 사용자 활동 등으로) 배치 결정이 달라졌으면
 제출을 막고 `{placement_changed: True, approved, current}`로 재승인을 유도한다.
@@ -114,3 +131,5 @@ claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
 | `SLURM_MCP_AGENT_IDLE_VRAM_PCT` | `5` | agent GPU를 idle로 볼 VRAM 사용률 임계(%). 이상이면 busy 취급 |
 | `SLURM_MCP_AGENT_TIMEOUT` | `1.5` | agent `:7777` HTTP 타임아웃(초) |
 | `SLURM_MCP_ALLOW_SLURM_ONLY` | (미설정=fail-closed) | `1`이면 agent 무응답/nvml 실패 노드를 Slurm 정보만으로 판정(SSH 점유 교차확인 포기) |
+| `SLURM_MCP_DECISIONS` | (미설정=켜짐) | `0`이면 판정 로그(`decisions.jsonl`) 기록 끔 |
+| `SLURM_MCP_DECISIONS_DIR` | `~/.slurm-mcp` | 판정 로그 디렉토리 재정의(주로 테스트용) |
