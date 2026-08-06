@@ -8,7 +8,7 @@
 
 failover 우선순위·파티션·GRES 별칭은 **정책**(`config.Policy`)이 정한다 — 사이트 고유값은
 코드에 없다. 정책 미지정 시 `config.get_policy()`(정책 파일 → sinfo 자동 발견).
-**L40(node-remote, 서울 WAN)은 기본 failover 풀에서 제외한다**: /data 미마운트 +
+**WAN 너머 노드는 정책으로 failover 풀에서 뺄 수 있다**(태그 기반): 공유 스토리지 미마운트 +
 WAN 실측 11MB/s로 데이터 접근이 사실상 막혀 있어, scope='asan'(기본, 아산 로컬
 2노드만) 에서는 후보에 아예 들어오지 않는다. scope='all'을 명시해야 L40까지 확장.
 단 사용자가 **명시적으로 l40을 target으로 지정**하면 scope와 무관하게 항상 첫
