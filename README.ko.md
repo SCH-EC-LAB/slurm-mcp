@@ -1,0 +1,135 @@
+# slurm-mcp
+
+> **📌 이 작업본 = v2 Phase 1 (스마트 GPU 배정/failover).** "원하는 GPU 지정 → 사용
+> 중이면 자동 failover → 호출자 신원(euid)으로 Slurm 제출"까지 구현했다(로컬 검증 통과,
+> **클러스터 실검증 전**). 원래의 v1("Slurm 경유 제출"만; 큐 대기 중심)은 태그
+> `slurm-mcp-v1`로 보존한다. v1 대비 델타: `get_nodes` → `gpu_availability`(SSH 직접점유
+> 교차확인), `submit_job`이 partition/gpus 직접지정 대신 gpu+failover 두뇌로 배정.
+
+연구실 GPU 클러스터용 **per-user stdio Slurm MCP 서버**. Claude(CLI)가 GPU 노드에
+SSH로 직접 들어가 점유하는 대신, **Slurm 경유(sbatch/squeue/scancel)로 잡을 제출·조회·취소**
+하게 한다. 프로세스가 **호출 사용자의 Unix 신원 그대로** 실행되므로 잡이 그 사용자
+소유로 기록된다(특권 0 — root/sudo/JWT 불필요).
+
+> 라이브 Slack bot(gpu-monitor)과 **독립**된 별도 도구다. 테스트 후 붙인다.
+> 설계 근거·전체 맥락은 `CLAUDE.md` 참조.
+
+## 도구
+
+| 도구 | 종류 | 설명 |
+|---|---|---|
+| `get_queue(user?, partition?, mine?)` | 읽기 | 대기·실행 중 잡 큐 |
+| `gpu_availability(scope?)` | 읽기 | GPU 타입별/노드별 실제 free 현황(Slurm GresUsed × :7777 agent 교차확인). `scope="all"`(기본, 전체)·`"asan"`(l40 제외 아산 로컬만) |
+| `get_job_status(job_id)` | 읽기 | 상태(실행중=squeue, 완료=sacct/scontrol 폴백) |
+| `get_job_log(job_id, stream?, tail_lines?)` | 읽기 | 본인 잡 stdout/stderr 마지막 N줄(실패 진단) |
+| `submit_job(command\|script, gpu, gpus, …, allow_failover?, failover_scope?, queue_if_full?, partition?, dry_run?)` | 파괴적 | Slurm 제출(배치 두뇌). `dry_run=True`로 먼저 스크립트+배치 결정 검토 |
+| `cancel_job(job_id)` | 파괴적 | 본인 소유 잡 취소 |
+
+`submit_job` 인터페이스: `gpu`(a6000/pro6000/l40/any) + `gpus` + `allow_failover`(기본 True)
++ `failover_scope`(기본 `asan`) + `queue_if_full`(기본 False). `partition=`을 명시하면
+배치 두뇌를 **우회**하는 고급(v1) 경로다(이때만 `gpus=0` CPU-only 허용).
+
+submit/cancel은 `destructiveHint` + `requiresUserInteraction`(Claude Code에서 매 호출
+승인 유도). submit은 `--time` 미지정 시 기본값을 주입하고, 공유/시스템 경로 `rm -rf`
+등 파괴적 패턴은 거부한다(footgun 방지 — 보안 경계는 아님).
+
+## 배치 두뇌 동작
+
+**target-first-with-failover.** `gpu`로 원하는 GPU를 지정하면, 그 타입에 여유가 있으면
+그대로(`target`), 사용 중이면 정해진 순서(**A6000 → PRO6000 → L40**)로 `failover`한다.
+단 **L40(node-remote, 서울 WAN)** 은 /data 미마운트 + 실측 ≈11MB/s라 기본
+`failover_scope="asan"`에서 자동 failover 후보에서 빠진다 — `scope="all"`을 명시하거나
+`gpu="l40"`로 직접 지정할 때만 대상이 된다. L40에 배치될 잡이 `/data`를 참조하면 거부한다.
+
+**전 후보가 사용 중이면 제출하지 않고** `{all_full: True, occupancy, hint}`로 현황을
+돌려준다 — 큐 대기는 사용자가 `queue_if_full=True`로 명시할 때만(PENDING 제출). 요청
+GPU 수가 단일 노드 물리 한계를 넘으면 `infeasible`로 거부한다(영구 PENDING 방지).
+
+**SSH 직접점유 교차확인(fail-closed 기본).** 가용 판정은 Slurm의 `GresUsed`뿐 아니라 각
+GPU 노드의 nvidia-smi agent(`:7777`)를 함께 본다 — 누군가 Slurm을 우회해 SSH로 GPU를
+점유하면(cgroup 밖이라 Slurm은 모름) agent가 잡아내 그 노드를 배정에서 제외한다.
+agent가 응답하지 않거나 nvml이 실패하면 **안전을 택해 free=0**(fail-closed)으로 본다.
+`SLURM_MCP_ALLOW_SLURM_ONLY=1`로 Slurm 정보만으로 완화 가능(단 SSH 점유 미확인 위험).
+
+## 판정 로그 (`~/.slurm-mcp/decisions.jsonl`)
+
+가용성 판정은 원래 호출자 응답으로만 나가고 사라졌다. 이제 **판정 1건당 JSONL 한 줄**을
+`~/.slurm-mcp/decisions.jsonl`에 덧붙인다(`gpu_availability` 조회와 `submit_job` 배치가
+모두 이 경로를 지난다). 목적은 정량지표 ③의 부수 지표 — **"우회 점유(SSH squatter) 때문에
+배치가 차단/강등된 횟수"** 를 사후에 셀 수 있게 하려는 것이다(설계
+`../docs/design/quant-metrics.md` §4-③(c)). 연속 감시가 아니라 **게이트 발동 기록**이라
+탐지 건수의 정본은 아니고, 봇 트랙과의 교차검증 재료다.
+
+```json
+{"ts": "2026-07-31T05:45:49.478352+00:00", "event": "availability", "nodes": [{"node": "node-a", "gpu_type": "a6000", "total": 1, "slurm_free": 1, "free": 0, "state": "idle", "confidence": "both", "ssh_occupied": true}], "warnings": ["node-a: SSH squatter 의심(agent busy=1 > slurm used=0) — 노드 전체를 배치 후보에서 제외, free=0."], "squatter_detected": true}
+```
+
+기록은 **fail-silent**다 — 디스크·퍼미션·NFS 문제로 못 써도 가용성 판정과 반환값은
+그대로다. 파일은 개인 홈(NFS 공유) 아래 디렉토리 700 / 파일 600으로 만들어지므로
+**borg 백업에 자동 편승**한다(별도 수집 경로 불필요). 끄려면 `SLURM_MCP_DECISIONS=0`.
+
+**TOCTOU 재승인.** `dry_run=True`로 확인한 배치 결정을 세션 프로세스에 캐시한다.
+이후 `dry_run=False` 실제 제출 시 (다른 사용자 활동 등으로) 배치 결정이 달라졌으면
+제출을 막고 `{placement_changed: True, approved, current}`로 재승인을 유도한다.
+
+## 로컬 개발·테스트 (클러스터 불필요)
+
+```bash
+cd slurm-mcp
+python3 -m venv .venv
+./.venv/bin/pip install -e . pytest ruff
+./.venv/bin/python -m pytest -q          # 파서·배치·가용성·데니리스트 유닛
+./.venv/bin/ruff check slurm_mcp tests
+```
+
+## 배포 (control 노드 = 유일 submit host)
+
+control은 slurmctld·NFS 홈 서버이고 native `squeue/sbatch`가 있는 유일한 곳이다.
+**컨테이너 금지**(과거 nvidia 예약·root_squash로 실패) → 호스트 네이티브로.
+
+```bash
+# control에 배포(사용자 홈, sudo 불필요)
+python3 -m venv ~/.local/slurm-mcp-venv
+~/.local/slurm-mcp-venv/bin/pip install -e /path/to/slurm-mcp   # 코딩 전 pip show fastmcp로 버전 확인
+# 실행 확인(stdio 서버가 뜨는지)
+~/.local/slurm-mcp-venv/bin/python -m slurm_mcp   # Ctrl-C로 종료
+```
+
+## Claude CLI 등록
+
+교수 Claude를 **control에서** 돌리는 경우(로컬 stdio, 신원 자동·가장 깨끗):
+```bash
+claude mcp add slurm -- ~/.local/slurm-mcp-venv/bin/python -m slurm_mcp
+```
+
+교수 Claude를 **노트북에서** 돌리는 경우(clean-pipe ssh, `-t`/`-tt` 절대 금지):
+```bash
+claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
+  ~/.local/slurm-mcp-venv/bin/python -m slurm_mcp
+```
+> IP 대신 **호스트명** 사용(control IP 유동). `-t`/`-tt`는 PTY가 stdio JSON-RPC를 오염시켜 금지.
+
+## 검증 (최종 사용자 경로)
+
+배포 후 실제 클러스터에서:
+1. `gpu_availability`가 실제 free 현황을 반환(라이브 running 잡·agent 응답으로 필드·교차확인 확인).
+2. `submit_job(gpu="a6000", dry_run=True, …)` → 스크립트·배치 결정 검토 → `dry_run=False` 제출 → `squeue`에 **본인 계정**으로 뜨는지.
+3. A6000을 일부러 점유해 두고 다시 제출 → `failover`(PRO6000)로 배정되는지 / 전부 점유 시 `all_full`로 제출 안 하는지.
+4. `get_job_status` / `get_job_log`로 상태·로그 확인.
+5. `cancel_job`이 본인 잡만 취소하는지(타인 잡 거부 1회).
+6. **엔지니어링 DoD**: "A6000 지정 → (점유)failover → 실행 → 상태 → 로그 → 취소" 1사이클(전 과정 터미널 무개입). 라이브 running 잡으로 `parse_squeue(%b)`+`parse_sinfo_gres(GresUsed)` 재검증.
+
+## 환경 변수
+
+| 변수 | 기본 | 용도 |
+|---|---|---|
+| `SLURM_MCP_DEFAULT_TIME` | `02:00:00` | `--time` 미지정 시 주입값 |
+| `SLURM_MCP_MAX_SUBMITS_PER_MIN` | `6` | 단일 세션 폭주 차단기 |
+| `SLURM_MCP_BIN_DIR` | (auto) | slurm 바이너리 경로(비표준 설치) |
+| `SLURM_MCP_CMD_TIMEOUT` | `30` | slurm 명령 타임아웃(초) |
+| `SLURM_MCP_GPU_AGENTS` | (미설정) | `node=URL` 콤마 목록(예 `node-a=http://node-a:7777,…`). 미설정 노드는 `http://<node>:7777` 유도. 라이브 봇 `.env`/`GPU_AGENTS`는 참조 안 함 |
+| `SLURM_MCP_AGENT_IDLE_VRAM_PCT` | `5` | agent GPU를 idle로 볼 VRAM 사용률 임계(%). 이상이면 busy 취급 |
+| `SLURM_MCP_AGENT_TIMEOUT` | `1.5` | agent `:7777` HTTP 타임아웃(초) |
+| `SLURM_MCP_ALLOW_SLURM_ONLY` | (미설정=fail-closed) | `1`이면 agent 무응답/nvml 실패 노드를 Slurm 정보만으로 판정(SSH 점유 교차확인 포기) |
+| `SLURM_MCP_DECISIONS` | (미설정=켜짐) | `0`이면 판정 로그(`decisions.jsonl`) 기록 끔 |
+| `SLURM_MCP_DECISIONS_DIR` | `~/.slurm-mcp` | 판정 로그 디렉토리 재정의(주로 테스트용) |

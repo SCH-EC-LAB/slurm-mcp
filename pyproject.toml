@@ -1,17 +1,36 @@
 [project]
-name = "slurm-mcp"
+name = "slurm-mcp-server"
 version = "0.2.0"
-description = "연구실 GPU 클러스터용 per-user stdio Slurm MCP 서버 (Claude가 SSH 직접점유 대신 Slurm 경유 제출)"
+description = "Per-user stdio MCP server that lets AI agents submit jobs to a Slurm cluster as the calling user - no privileged daemon, no service token"
 requires-python = ">=3.10"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+keywords = ["slurm", "hpc", "mcp", "model-context-protocol", "gpu", "scheduler"]
+authors = [{name = "YoungWook Park"}]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: System Administrators",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Distributed Computing",
+]
 dependencies = [
     "fastmcp>=3,<4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/SCH-EC-LAB/slurm-mcp"
+Issues = "https://github.com/SCH-EC-LAB/slurm-mcp/issues"
 
 [project.scripts]
 slurm-mcp = "slurm_mcp.server:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]  # PEP 639 라이선스 표현식
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

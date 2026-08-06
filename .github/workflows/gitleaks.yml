@@ -1,0 +1,44 @@
+name: gitleaks
+
+# 공개 전 게이트 — 커밋 히스토리 전체에서 시크릿을 찾는다(2026-08-01 신설).
+# ⚠️ 공식 gitleaks-action(v2)은 **조직 소유 레포에서 유료 라이선스 키**를 요구하므로
+#    CLI 바이너리를 직접 받아 돌린다(라이선스 불요, 룰셋은 동일).
+# 오탐 예외는 레포 루트 .gitleaks.toml에서만 관리한다(파일+정규식 AND 조건).
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # ⛔ 필수 — 얕은 클론이면 과거 커밋을 못 본다
+
+      - name: gitleaks 설치
+        env:
+          VERSION: 8.30.1
+        run: |
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" \
+            | tar -xz gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: 전체 히스토리 스캔
+        run: |
+          gitleaks git . --log-opts=--all --redact --no-banner \
+            --report-format sarif --report-path gitleaks.sarif
+
+      - name: 리포트 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks.sarif
+          if-no-files-found: ignore
