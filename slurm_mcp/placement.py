@@ -7,7 +7,7 @@
 `availability.collect()`가 만들어 여기 넘긴다.
 
 failover 우선순위·파티션·GRES 별칭은 **정책**(`config.Policy`)이 정한다 — 사이트 고유값은
-코드에 없다. 정책 미지정 시 `DEFAULT_POLICY`(현 클러스터 값, R2 2단계에서 제거 예정).
+코드에 없다. 정책 미지정 시 `config.get_policy()`(정책 파일 → sinfo 자동 발견).
 **L40(node-remote, 서울 WAN)은 기본 failover 풀에서 제외한다**: /data 미마운트 +
 WAN 실측 11MB/s로 데이터 접근이 사실상 막혀 있어, scope='asan'(기본, 아산 로컬
 2노드만) 에서는 후보에 아예 들어오지 않는다. scope='all'을 명시해야 L40까지 확장.
@@ -23,48 +23,14 @@ WAN 실측 11MB/s로 데이터 접근이 사실상 막혀 있어, scope='asan'(�
 """
 from __future__ import annotations
 
-from .config import SCOPE_ALL, Policy
+from . import config
+from .config import Policy
 
-# ⚠️ **사이트 고유값 — R2 2단계에서 정책 파일로 옮기고 여기는 비운다.**
-#    지금은 동작 불변을 보장하려고 우리 클러스터 값을 기본 정책으로 남겨둔다.
-#    사이트는 `$SLURM_MCP_POLICY`/`~/.config/slurm-mcp/policy.json`으로 덮어쓰거나,
-#    파일이 없으면 `Policy.discover(sinfo 결과)`로 자동 구성한다(config.py).
-DEFAULT_POLICY = Policy.from_dict(
-    {
-        "gpu_types": [
-            {"name": "a6000", "partition": "a6000", "gres_type": "a6000"},
-            {"name": "pro6000", "partition": "pro6000", "gres_type": "rtxpro6000"},
-            {
-                "name": "l40",
-                "partition": "l40",
-                "gres_type": "l40",
-                "tags": ["wan", "no-shared-data"],
-            },
-        ],
-        "any_partition": "local",
-        "scopes": {"asan": ["a6000", "pro6000"]},
-        "guards": [
-            {
-                "when_tag": "no-shared-data",
-                "deny_paths": ["/data"],
-                "message": "이 노드에는 공유 스토리지(/data)가 마운트되지 않는다",
-            }
-        ],
-    }
-)
-
-# 하위호환 뷰 — 기존 임포트(availability 등)를 깨지 않으려고 정책에서 파생시킨다.
-GPU_PARTITION = {
-    **{t.name: t.partition for t in DEFAULT_POLICY.gpu_types},
-    "any": DEFAULT_POLICY.any_partition,
-}
-FAILOVER_ORDER = DEFAULT_POLICY.names
-SCOPE_ALLOWED = {
-    **{k: set(v) for k, v in DEFAULT_POLICY.scopes.items()},
-    SCOPE_ALL: set(DEFAULT_POLICY.names),
-}
-GPU_GRES_TYPE = {t.name: t.gres_type for t in DEFAULT_POLICY.gpu_types}
-GRES_GPU_TYPE = {v: k for k, v in GPU_GRES_TYPE.items()}  # 역매핑(availability가 사용)
+# 사이트 고유값은 이 모듈에 **없다**. 정책(`config.Policy`)이 파티션·GRES 별칭·
+# failover 순서·스코프·가드를 전부 정한다. 정책은 호출측(availability/server)이
+# 파일 또는 sinfo 자동 발견으로 만들어 넘긴다. 인자로 안 주면 빈 정책이라
+# `decide()`는 모든 gpu 이름을 invalid로 떨어뜨린다(조용한 오배치보다 명시적 실패).
+EMPTY_POLICY = Policy()
 
 # sinfo 상태(%t)가 이 접두사로 시작하면 "가동 중"으로 본다(idle/mix/alloc/completing
 # 계열). 그 외(down/drain/maint/unknown 등)는 배치 불가 노드로 취급한다.
@@ -92,7 +58,7 @@ def resolve_candidates(
     - 정책에 없는 scope면 여기서 예외를 던지지 않는다(빈 허용집합으로
       취급) — 유효성 검증은 호출측인 decide()가 먼저 하고 invalid로 처리한다.
     """
-    p = policy or DEFAULT_POLICY
+    p = policy or config.get_policy()
     allowed = p.scope_types(scope)
     order = p.names
     if gpu == "any":
@@ -196,7 +162,7 @@ def decide(
          - queue_if_full=True → decision="queue"(partition=(p.partition_of(gpu) or p.any_partition)).
          - False → decision="none", reason에 후보별 busy/down 내역.
     """
-    p = policy or DEFAULT_POLICY
+    p = policy or config.get_policy()
     known_gpu = gpu == "any" or p.get(gpu) is not None
     if not known_gpu or not p.has_scope(failover_scope) or gpus < 1:
         bad: list[str] = []

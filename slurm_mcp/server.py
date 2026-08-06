@@ -6,9 +6,9 @@ Claude(CLI)가 `claude mcp add`로 등록해 쓴다. 프로세스는 호출 사�
 읽기 도구: get_queue, gpu_availability, get_job_status, get_job_log(본인 로그 한정)
 파괴적 도구: submit_job(dry_run 지원), cancel_job — 매 호출 사람 승인 유도.
 
-submit_job은 원하는 GPU를 지정하면(gpu=a6000/pro6000/l40/any) 배치 두뇌가 실제
+submit_job은 원하는 GPU를 지정하면(gpu=<정책이 아는 타입>|any) 배치 두뇌가 실제
 가용 현황(Slurm GresUsed + :7777 nvidia-smi agent 교차확인)을 보고 자동 배정한다 —
-사용 중이면 정해진 순서로 failover(A6000→PRO6000), 전부 차 있으면 queue_if_full로
+사용 중이면 정책 순서대로 failover, 전부 차 있으면 queue_if_full로
 큐 대기를 선택. partition= 을 명시하면 두뇌를 우회하는 고급(v1) 경로다.
 
 ⚠️ MCP 어노테이션/승인은 UX 힌트일 뿐 강제가 아니다(스펙). 실제 자원 강제는
@@ -22,7 +22,7 @@ import os
 
 from fastmcp import FastMCP
 
-from . import availability, parse, placement, submit
+from . import config, availability, parse, placement, submit
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -37,8 +37,8 @@ mcp = FastMCP(
         "들어가 실행하지 말고 반드시 이 도구로 Slurm에 제출하라(sbatch). 잡은 호출 "
         f"사용자({USER}) 소유로 제출된다. 큐 확인=get_queue, GPU 가용=gpu_availability, "
         "상태=get_job_status(job_id), 로그=get_job_log(job_id), 제출=submit_job, "
-        "취소=cancel_job. submit_job은 gpu=(a6000/pro6000/l40/any)로 원하는 GPU를 "
-        "지정하면 사용 중일 때 자동 failover(A6000→PRO6000)하고, 전부 차 있으면 "
+        "취소=cancel_job. submit_job은 gpu=(정책이 아는 타입 또는 any)로 원하는 GPU를 "
+        "지정하면 사용 중일 때 정책 순서로 자동 failover하고, 전부 차 있으면 "
         "queue_if_full=True로 큐 대기를 선택한다. 제출 전 submit_job(dry_run=True)로 "
         "스크립트를 먼저 검토하라. 무백업 /data와 공유 홈에 파괴적(rm -rf 등) 작업을 "
         "넣지 말 것."
@@ -135,25 +135,28 @@ def get_queue(user: str | None = None, partition: str | None = None, mine: bool 
 def gpu_availability(scope: str = "all") -> dict:
     """GPU 가용 현황을 조회한다.
 
-    scope="all"(기본): 전체 노출 — l40(node-remote, 서울 WAN)까지 다 보여준다.
-    scope="asan": l40을 빼고 아산 로컬(a6000/pro6000)만.
+    scope="all"(기본): 정책이 아는 모든 GPU 타입을 보여준다.
+    그 외 이름: 정책의 `scopes`에 정의된 부분집합만(예: 원격 노드를 뺀 로컬 전용).
     읽기 도구라 기본이 all — **가시성이 목적**이라 기본 필터링하지 않는다(submit_job의
     failover 기본 scope='asan'과는 다르다: 그쪽은 자동 배정 대상을 좁히는 것이고,
     여기선 현황을 다 보여준다).
     """
-    if scope not in ("all", "asan"):
-        return {"error": f"알 수 없는 scope='{scope}'. 'all'(전체) 또는 'asan'(아산 로컬만)."}
+    pol = config.get_policy()
+    if not pol.has_scope(scope):
+        known = ", ".join(sorted({config.SCOPE_ALL, *pol.scopes}))
+        return {"error": f"알 수 없는 scope='{scope}'. 사용 가능: {known}."}
     try:
         avail = availability.collect()
     except SlurmUnavailable as e:
         return _err(e)
     if "error" in avail:
         return avail
-    if scope == "asan":
+    if scope != config.SCOPE_ALL:
+        allowed = pol.scope_types(scope)
         avail = {
             **avail,
-            "nodes": [n for n in avail["nodes"] if n.get("gpu_type") != "l40"],
-            "gpu_types": {k: v for k, v in avail["gpu_types"].items() if k != "l40"},
+            "nodes": [n for n in avail["nodes"] if n.get("gpu_type") in allowed],
+            "gpu_types": {k: v for k, v in avail["gpu_types"].items() if k in allowed},
         }
     return avail
 
@@ -221,9 +224,9 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
 
 @mcp.tool(
     annotations=WRITE, meta=CONFIRM,
-    description=("GPU 잡을 Slurm에 제출한다(호출 사용자 소유). gpu=(a6000/pro6000/l40/any)로 "
+    description=("GPU 잡을 Slurm에 제출한다(호출 사용자 소유). gpu=(정책이 아는 타입 또는 any)로 "
                  "원하는 GPU를 지정하면 배치 두뇌가 실제 가용 현황을 보고 자동 배정하고, 사용 "
-                 "중이면 자동 failover(A6000→PRO6000)한다. 전부 차 있으면 제출하지 않고 알리며 "
+                 "중이면 정책 순서로 자동 failover한다. 전부 차 있으면 제출하지 않고 알리며 "
                  "queue_if_full=True면 큐 대기로 제출한다. command로 간단히 감싸거나 script로 "
                  "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
                  "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
@@ -232,7 +235,7 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
 def submit_job(
     command: str | None = None,
     script: str | None = None,
-    gpu: str = "a6000",
+    gpu: str = "any",
     gpus: int = 1,
     time: str | None = None,
     mem: str | None = None,
@@ -241,7 +244,7 @@ def submit_job(
     chdir: str | None = None,
     output: str | None = None,
     allow_failover: bool = True,
-    failover_scope: str = "asan",
+    failover_scope: str = "",
     queue_if_full: bool = False,
     partition: str | None = None,   # 고급: 지정 시 배치 두뇌 우회(v1 경로), gpus=0 허용
     dry_run: bool = False,
@@ -281,10 +284,14 @@ def submit_job(
         return avail
     occupancy = avail["gpu_types"]
 
-    # 4) 배치 결정(순수 두뇌).
+    # 4) 배치 결정(순수 두뇌). 정책은 여기서 해석한다 — availability가 sinfo를 이미
+    #    읽었으므로 정책 파일이 없어도 자동 발견 결과가 캐시돼 있다.
+    pol = config.get_policy()
+    failover_scope = failover_scope or pol.default_scope
     plc = placement.decide(
         gpu=gpu, gpus=gpus, allow_failover=allow_failover,
         failover_scope=failover_scope, queue_if_full=queue_if_full, nodes=avail["nodes"],
+        policy=pol,
     )
 
     # 5) 결정 분기.
@@ -296,13 +303,16 @@ def submit_job(
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출"}
 
-    # 6) L40 /data 가드: node-remote은 /data 미마운트 + WAN → /data 참조 잡 배치 불가.
-    if plc["gpu_type"] == "l40":
+    # 6) 정책 가드: 태그가 붙은 GPU 타입에 대해 특정 경로 참조를 막는다(예: 공유
+    #    스토리지가 없는 원격 노드). 실행은 되는데 데이터를 못 읽는 늦은 실패를 배치에서 차단.
+    for guard in pol.guards_for(plc["gpu_type"] or ""):
         for val in (chdir, output, command, script):
-            if val and "/data" in val:
-                return {"error": ("L40(node-remote)은 /data 미마운트 + WAN(≈11MB/s) — /data를 "
-                                  "참조하는 잡은 배치 불가. 경로를 홈으로 바꾸거나 다른 GPU를 "
-                                  "지정하세요."),
+            if not val:
+                continue
+            hit = next((p for p in guard.deny_paths if p in val), None)
+            if hit:
+                return {"error": (f"{plc['gpu_type']}: {guard.message} "
+                                  f"(요청이 '{hit}'를 참조) — 경로를 바꾸거나 다른 GPU를 지정하세요."),
                         "placement": plc, "occupancy": occupancy,
                         "availability_warnings": avail["warnings"]}
 

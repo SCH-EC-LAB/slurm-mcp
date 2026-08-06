@@ -81,6 +81,7 @@ class Guard:
 class Policy:
     gpu_types: tuple[GpuType, ...] = ()
     any_partition: str = "local"
+    default_scope: str = SCOPE_ALL
     scopes: dict[str, frozenset[str]] = field(default_factory=dict)
     guards: tuple[Guard, ...] = ()
 
@@ -143,6 +144,7 @@ class Policy:
         return cls(
             gpu_types=types,
             any_partition=data.get("any_partition", "local"),
+            default_scope=data.get("default_scope", SCOPE_ALL),
             scopes=scopes,
             guards=guards,
         )
@@ -178,3 +180,23 @@ def load_policy(path: str | os.PathLike | None = None) -> Policy | None:
         return None
     with candidate.open(encoding="utf-8") as f:
         return Policy.from_dict(json.load(f))
+
+
+_CACHED: Policy | None = None
+
+
+def get_policy(nodes: list[dict] | None = None, *, refresh: bool = False) -> Policy:
+    """이 프로세스가 쓸 정책. 파일 → 자동 발견 → 빈 정책 순으로 해석한다.
+
+    `nodes`(sinfo 파싱 결과)를 주면 파일이 없을 때 자동 발견에 쓴다. per-user stdio라
+    프로세스가 짧게 살고 클러스터 구성이 그 사이 바뀔 일이 없어 결과를 캐시한다
+    (`refresh=True`로 무효화 — 테스트용).
+    """
+    global _CACHED
+    if _CACHED is not None and not refresh:
+        return _CACHED
+    policy = load_policy()
+    if policy is None or not policy.gpu_types:
+        policy = Policy.discover(nodes or [])
+    _CACHED = policy
+    return policy

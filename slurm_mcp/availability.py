@@ -28,7 +28,8 @@ import os
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from . import decisions, parse, placement
+from . import config, decisions, parse, placement
+from .config import Policy
 from .slurmcmd import run
 
 AGENT_IDLE_VRAM_PCT = float(os.environ.get("SLURM_MCP_AGENT_IDLE_VRAM_PCT", "5"))
@@ -87,8 +88,14 @@ def _agent_busy_gpus(agent: dict) -> int:
 
 
 def merge_free(slurm_rows: list[dict], agents: dict[str, dict | None],
-               *, allow_slurm_only: bool = False) -> dict:
-    """Slurm sinfo 행 + agent 응답을 병합해 실제 배치 가능 GPU를 판정(순수 함수)."""
+               *, allow_slurm_only: bool = False, policy: Policy | None = None) -> dict:
+    """Slurm sinfo 행 + agent 응답을 병합해 실제 배치 가능 GPU를 판정(순수 함수).
+
+    `policy`는 GRES 타입 별칭(예 `rtxpro6000`→`pro6000`)과 파티션 이름을 정한다.
+    안 주면 프로세스 정책(정책 파일 → sinfo 자동 발견)을 쓴다. 자동 발견이면
+    GRES 타입명이 그대로 사용자향 이름이 되므로 별칭 경고는 나오지 않는다.
+    """
+    pol = policy or config.get_policy(slurm_rows)
     warnings: list[str] = []
     nodes: list[dict] = []
     raw_partition_by_type: dict[str, str] = {}
@@ -109,8 +116,8 @@ def merge_free(slurm_rows: list[dict], agents: dict[str, dict | None],
         raw_type, total = next(iter(gres.items()))
         used = gres_used.get(raw_type, 0)
 
-        gpu_type = placement.GRES_GPU_TYPE.get(raw_type, raw_type)
-        if raw_type not in placement.GRES_GPU_TYPE:
+        gpu_type = pol.type_of_gres(raw_type) or raw_type
+        if pol.type_of_gres(raw_type) is None:
             warnings.append(f"{node}: 미지 GPU gres 타입 '{raw_type}', 이름 그대로 사용")
         raw_partition_by_type.setdefault(gpu_type, row.get("partition", ""))
 
@@ -168,7 +175,7 @@ def merge_free(slurm_rows: list[dict], agents: dict[str, dict | None],
     for n in nodes:
         gt = n["gpu_type"]
         entry = gpu_types.setdefault(gt, {
-            "partition": placement.GPU_PARTITION.get(gt, raw_partition_by_type.get(gt, "")),
+            "partition": pol.partition_of(gt) or raw_partition_by_type.get(gt, ""),
             "total": 0, "free": 0, "capacity": 0,
         })
         entry["total"] += n["total"]
