@@ -198,3 +198,63 @@ def test_agent_map_no_env_all_default(monkeypatch):
     monkeypatch.delenv("SLURM_MCP_GPU_AGENTS", raising=False)
     mapping = availability.agent_map(["node-remote"])
     assert mapping == {"node-remote": "http://node-remote:7777"}
+
+
+# --- Slurm 관리 밖 카드 차감 ---
+# 계기: 물리 2장 중 상주 서비스가 쥔 카드를 gres.conf 에서 빼 total=1 이 되자,
+# busy(1) > used(0) 판정으로 **비어 있는 나머지 카드까지** 배치 후보에서 빠졌다.
+
+AGENT_PRO6000_ONE_BUSY = {
+    "server": "PRO6000", "nvml_ok": True,
+    "gpus": [
+        {"gpu_idx": 0, "name": "PRO 6000", "util_pct": 0.0, "vram_used_gb": 0.58,
+         "vram_total_gb": 95.59, "vram_pct": 0.61, "temp_c": 31.0, "processes": []},
+        {"gpu_idx": 1, "name": "PRO 6000", "util_pct": 0.0, "vram_used_gb": 85.93,
+         "vram_total_gb": 95.59, "vram_pct": 89.89, "temp_c": 33.0,
+         "processes": [{"pid": 4242, "script_name": "serving"}]},
+    ],
+}
+
+
+def test_관리밖_카드는_squatter_판정에서_차감된다():
+    """물리 2장 중 1장만 Slurm 이 관리(total=1) → 그 1장이 busy 여도 노드를 버리지 않는다."""
+    rows = [_row("node-b", "idle", "pro6000", {"rtxpro6000": 1})]
+    result = availability.merge_free(rows, {"node-b": AGENT_PRO6000_ONE_BUSY})
+    node = result["nodes"][0]
+    assert node["ssh_occupied"] is False
+    assert node["free"] == 1          # 비어 있는 카드를 쓸 수 있어야 한다
+    assert node["slurm_free"] == 1
+    assert any("Slurm 관리 밖" in w for w in result["warnings"])
+
+
+def test_관리밖이_없으면_기존_squatter_판정_그대로():
+    """물리=total 인 노드는 동작이 전혀 바뀌면 안 된다 — 회귀 방어."""
+    rows = [_row("node-a", "idle", "a6000", {"a6000": 1})]
+    agent = _agent(gpus=[_gpu(0, vram_pct=40.0, processes=[{"pid": 123}])])
+    result = availability.merge_free(rows, {"node-a": agent})
+    node = result["nodes"][0]
+    assert node["ssh_occupied"] is True
+    assert node["free"] == 0
+    assert any("squatter" in w.lower() for w in result["warnings"])
+
+
+def test_관리밖_차감후에도_초과면_여전히_squatter():
+    """물리 2·total 1 인데 2장 다 busy → 관리분에도 점유가 있다 → 방어 유지."""
+    rows = [_row("node-b", "idle", "pro6000", {"rtxpro6000": 1})]
+    agent = _agent(gpus=[
+        _gpu(0, vram_pct=70.0, processes=[{"pid": 1}]),
+        _gpu(1, vram_pct=90.0, processes=[{"pid": 4242}]),
+    ])
+    result = availability.merge_free(rows, {"node-b": agent})
+    node = result["nodes"][0]
+    assert node["ssh_occupied"] is True
+    assert node["free"] == 0
+
+
+def test_관리밖_차감은_음수로_내려가지_않는다():
+    """total 이 물리보다 크게 잘못 잡혀도(설정 오류) 계산이 깨지지 않아야 한다."""
+    rows = [_row("node-b", "idle", "pro6000", {"rtxpro6000": 4})]
+    result = availability.merge_free(rows, {"node-b": AGENT_PRO6000_ONE_BUSY})
+    node = result["nodes"][0]
+    assert node["free"] >= 0
+    assert node["ssh_occupied"] is True   # busy(1) > used(0), 차감 0

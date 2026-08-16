@@ -136,16 +136,38 @@ def merge_free(slurm_rows: list[dict], agents: dict[str, dict | None],
         agent = agents.get(node)
         if agent and agent.get("nvml_ok"):
             busy_gpus = _agent_busy_gpus(agent)
-            if busy_gpus > used:
+            # 🔑 Slurm 관리 밖 카드 차감.
+            # 에이전트는 노드의 **물리** GPU 를 전부 세지만, Slurm 이 스케줄하는 건 gres.conf 에
+            # 선언된 것뿐이다. 둘이 다르면 그 차이는 "Slurm 이 애초에 배정할 수 없는 카드"이므로
+            # squatter 판정에서 빼야 한다. 안 빼면 관리 밖 카드 한 장이 노드 전체를 버린다 —
+            # 물리 2·선언 1 인 노드에서 상주 서비스가 한 장을 쥐면 busy(1) > used(0) 이 되어
+            # **비어 있는 나머지 한 장까지** 배치 후보에서 빠진다.
+            #
+            # 어느 카드인지 식별하지 않는 이유: 에이전트 gpu_idx(NVML 열거순 = PCI 오름차순)와
+            # Slurm GRES 인덱스(gres.conf File= 순 = /dev/nvidiaN minor)는 **서로 다른 체계**이고
+            # 실제로 역전된 노드가 있다(NVML 0 ↔ /dev/nvidia1). 인덱스로 맞추면 정반대 카드를
+            # 가리키므로, 식별 없이 **개수만으로** 판정한다.
+            physical = len(agent.get("gpus") or [])
+            unmanaged = max(0, physical - total)
+            busy_in_pool = max(0, busy_gpus - unmanaged)
+            if unmanaged:
+                warnings.append(
+                    f"{node}: 물리 {physical}장 중 {unmanaged}장은 Slurm 관리 밖"
+                    "(gres.conf 미선언) — squatter 판정에서 차감."
+                )
+            if busy_in_pool > used:
                 free = 0
                 confidence = "both"
                 ssh_occupied = True
+                detail = f"agent busy={busy_gpus}"
+                if unmanaged:
+                    detail += f", 관리 밖 {unmanaged} 차감 → {busy_in_pool}"
                 warnings.append(
-                    f"{node}: SSH squatter 의심(agent busy={busy_gpus} > slurm used={used}) "
+                    f"{node}: SSH squatter 의심({detail} > slurm used={used}) "
                     "— 노드 전체를 배치 후보에서 제외, free=0."
                 )
             else:
-                free = min(slurm_free, total - busy_gpus)
+                free = min(slurm_free, total - busy_in_pool)
                 confidence = "both"
                 ssh_occupied = False
         else:
