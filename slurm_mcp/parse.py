@@ -119,19 +119,29 @@ def parse_sinfo_gres(text: str) -> list[dict]:
 def parse_sacct(text: str) -> list[dict]:
     """sacct -P -n -o JobID,JobName,State,ExitCode,Elapsed,MaxRSS,AllocTRES 출력.
 
-    -P 는 '|' 구분자. .batch/.extern 스텝은 제외하고 최상위 잡 라인만 남긴다.
+    -P 는 '|' 구분자. 최상위 잡 라인을 남기되, .batch 스텝 등의 MaxRSS를 최상위 레코드로 롤업한다.
     """
     fields = ["job_id", "name", "state", "exit_code", "elapsed", "max_rss", "alloc_tres"]
-    rows: list[dict] = []
+    rows_by_id: dict[str, dict] = {}
+    step_rss: dict[str, str] = {}
     for ln in _split_lines(text):
         parts = ln.split("|")
         row = {fields[i]: (parts[i].strip() if i < len(parts) else "")
                for i in range(len(fields))}
-        # 최상위 잡 라인만(예: "12345" 유지, "12345.batch"/"12345.extern" 제외)
-        if "." in row["job_id"]:
+        jid = row["job_id"]
+        if "." in jid:
+            parent_id, _, step = jid.partition(".")
+            rss = row.get("max_rss", "")
+            if rss and (step == "batch" or parent_id not in step_rss):
+                step_rss[parent_id] = rss
             continue
-        rows.append(row)
-    return rows
+        rows_by_id[jid] = row
+
+    for parent_id, rss in step_rss.items():
+        if parent_id in rows_by_id and not rows_by_id[parent_id].get("max_rss"):
+            rows_by_id[parent_id]["max_rss"] = rss
+
+    return list(rows_by_id.values())
 
 
 def parse_scontrol_job(text: str) -> dict:

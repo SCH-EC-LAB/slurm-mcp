@@ -148,6 +148,14 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
         if not lines or not lines[0].startswith("#!"):
             lines.insert(0, "#!/bin/bash")
         inject: list[str] = []
+        if not _has_directive(spec.script, "--job-name") and not _has_directive(spec.script, "-J"):
+            if spec.job_name:
+                inject.append(f"#SBATCH --job-name={spec.job_name}")
+                directives["job_name"] = spec.job_name
+        else:
+            m = re.search(r"^#SBATCH\s+(?:--job-name[=\s]+|-J\s*)(\S+)", spec.script, re.MULTILINE)
+            if m:
+                directives["job_name"] = m.group(1)
         if not _has_directive(spec.script, "--time") and not _has_directive(spec.script, "-t"):
             t = note_time(None)
             inject.append(f"#SBATCH --time={t}")

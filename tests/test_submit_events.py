@@ -136,13 +136,21 @@ def test_escape_path_marks_path_and_reads_job_name_from_script(logdir, fake_sbat
 
 
 def test_escape_script_without_jobname_logs_none(logdir, fake_sbatch, policy, monkeypatch):
-    # script 모드에서 job_name 파라미터는 디렉티브로 주입되지 않는다 → 회계엔 'sbatch' 로 남는다.
-    # B1 팔의 「이름 누출」 구멍이 실재함을 회귀로 고정한다(런처가 제출 사본의 이름을 강제해야 하는 이유).
+    # script 모드에서 스크립트에도 디렉티브가 없고 job_name 파라미터도 없으면 None (회계엔 Slurm 기본 'sbatch')
     monkeypatch.setattr(config, "_CACHED", policy)
-    server.submit_job(script="#!/bin/bash\nhostname\n", partition="a6000", gpus=1,
-                      job_name="ignored-in-script-mode")
+    server.submit_job(script="#!/bin/bash\nhostname\n", partition="a6000", gpus=1)
     ev = _events(logdir)
     assert ev[0]["job_name"] is None
+
+
+def test_escape_script_with_jobname_param_injected(logdir, fake_sbatch, policy, monkeypatch):
+    # script 모드에서 job_name 파라미터가 주어지면 디렉티브로 주입되어 관측 이벤트와 회계에 반영된다
+    monkeypatch.setattr(config, "_CACHED", policy)
+    r = server.submit_job(script="#!/bin/bash\nhostname\n", partition="a6000", gpus=1,
+                          job_name="injected-job-name")
+    ev = _events(logdir)
+    assert ev[0]["job_name"] == "injected-job-name"
+    assert "#SBATCH --job-name=injected-job-name" in r["script"]
 
 
 def test_submit_failed_recorded(logdir, cluster, monkeypatch):

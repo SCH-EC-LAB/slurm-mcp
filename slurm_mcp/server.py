@@ -17,6 +17,7 @@ Slurm QOS/job_submit/lua의 몫이며 이 서버는 인체공학+감사+footgun 
 from __future__ import annotations
 
 import getpass
+import glob
 import hashlib
 import os
 import re
@@ -127,7 +128,7 @@ def _script_sha(rr: submit.RenderResult) -> str | None:
         return None
 
 
-_JOBNAME_RE = re.compile(r"^#SBATCH\s+(?:--job-name=|-J\s*)(\S+)", re.MULTILINE)
+_JOBNAME_RE = re.compile(r"^#SBATCH\s+(?:--job-name[=\s]+|-J\s*)(\S+)", re.MULTILINE)
 
 
 def _effective_job_name(rr: submit.RenderResult, spec: submit.SubmitSpec) -> str | None:
@@ -231,21 +232,59 @@ def get_job_status(job_id: str) -> dict:
 @mcp.tool(annotations=READ, description="본인 잡의 stdout/stderr 로그 마지막 N줄을 조회한다(실패 원인 진단용). 본인 로그만 접근.")
 def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict:
     jid = str(job_id).strip()
+    path = None
+    state = ""
     try:
         r = run("scontrol", ["show", "job", jid])
+        if r.ok and r.stdout.strip():
+            info = parse.summarize_status(parse.parse_scontrol_job(r.stdout))
+            path = info.get("std_err" if stream == "err" else "std_out")
+            state = info.get("state", "")
     except SlurmUnavailable as e:
         return _err(e)
-    if not r.ok or not r.stdout.strip():
-        return {"error": f"job {jid} 정보 없음(완료 후 purge됐거나 잘못된 id)."}
-    info = parse.summarize_status(parse.parse_scontrol_job(r.stdout))
-    path = info["std_err"] if stream == "err" else info["std_out"]
+
+    # scontrol 에서 경로를 못 찾았을 때(완료 후 purge 된 잡 등): sacct + 홈 파일시스템 폴백
     if not path:
-        return {"error": f"{stream} 로그 경로를 찾을 수 없음."}
+        try:
+            ra = run("sacct", ["-j", jid, "-P", "-n", "-o", "JobID,JobName,State,User,WorkDir"])
+            if ra.ok and ra.stdout.strip():
+                for line in ra.stdout.splitlines():
+                    parts = line.split("|")
+                    if parts and parts[0].strip() == jid:
+                        job_name = parts[1].strip() if len(parts) > 1 else ""
+                        state = parts[2].strip() if len(parts) > 2 else ""
+                        owner = parts[3].strip() if len(parts) > 3 else ""
+                        workdir = parts[4].strip() if len(parts) > 4 else ""
+                        if owner and owner != USER:
+                            return {"error": f"본인({USER}) 소유 잡이 아닙니다(소유자={owner}). 취소/조회 거부."}
+                        ext = ".err" if stream == "err" else ".out"
+                        candidates = []
+                        if job_name:
+                            safe_name = re.sub(r"[^A-Za-z0-9_.-]", "_", job_name)
+                            candidates.append(os.path.join(HOME, f"slurm-{safe_name}-{jid}{ext}"))
+                            if workdir and workdir != HOME:
+                                candidates.append(os.path.join(workdir, f"slurm-{safe_name}-{jid}{ext}"))
+                        candidates.append(os.path.join(HOME, f"slurm-{jid}{ext}"))
+                        for cand in candidates:
+                            if os.path.exists(cand):
+                                path = cand
+                                break
+                        if not path:
+                            matches = glob.glob(os.path.join(HOME, f"slurm-*-{jid}{ext}"))
+                            if not matches:
+                                matches = glob.glob(os.path.join(HOME, f"*-{jid}{ext}"))
+                            if matches:
+                                path = matches[0]
+                        break
+        except SlurmUnavailable:
+            pass
+
+    if not path:
+        return {"error": f"job {jid} 정보 없음(완료 후 purge됐거나 잘못된 id)."}
     real = os.path.realpath(os.path.expanduser(path))
     if not (real == os.path.realpath(HOME) or real.startswith(os.path.realpath(HOME) + os.sep)):
         return {"error": f"본인 홈({HOME}) 밖 로그는 접근하지 않습니다: {path}"}
     if not os.path.exists(real):
-        state = info.get("state", "")
         return {"error": f"로그 파일 아직 없음({real}). 잡 상태={state} (PENDING이면 미생성)."}
     try:
         with open(real, "r", errors="replace") as f:
@@ -253,7 +292,7 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
     except OSError as e:
         return {"error": f"로그 읽기 실패: {e}"}
     tail = data[-max(1, tail_lines):]
-    return {"path": real, "state": info.get("state", ""), "lines": len(data),
+    return {"path": real, "state": state, "lines": len(data),
             "truncated": len(data) > tail_lines, "content": "".join(tail)}
 
 

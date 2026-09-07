@@ -68,6 +68,28 @@ def test_user_script_gets_missing_directives_injected():
     assert "big_train.py" in rr.script
 
 
+def test_user_script_injects_job_name():
+    # script 모드에서도 job_name 파라미터가 주어지면 주입된다
+    user_script = "#!/bin/bash\npython train.py\n"
+    rr = submit.render(_spec(script=user_script, job_name="my-paper-run"), HOME)
+    assert "#SBATCH --job-name=my-paper-run" in rr.script
+    assert rr.directives["job_name"] == "my-paper-run"
+
+    # 스크립트에 이미 job-name 이 있으면 스크립트 값이 우선 (등호 및 공백 구분 모두 지원)
+    user_script_with_name = "#!/bin/bash\n#SBATCH --job-name=script-defined\npython train.py\n"
+    rr2 = submit.render(_spec(script=user_script_with_name, job_name="param-name"), HOME)
+    assert "#SBATCH --job-name=script-defined" in rr2.script
+    assert rr2.directives["job_name"] == "script-defined"
+
+    user_script_space = "#!/bin/bash\n#SBATCH --job-name space-defined\npython train.py\n"
+    rr3 = submit.render(_spec(script=user_script_space, job_name="param-name"), HOME)
+    assert rr3.directives["job_name"] == "space-defined"
+
+    user_script_short = "#!/bin/bash\n#SBATCH -J short-flag\npython train.py\n"
+    rr4 = submit.render(_spec(script=user_script_short, job_name="param-name"), HOME)
+    assert rr4.directives["job_name"] == "short-flag"
+
+
 def test_user_script_keeps_own_directives():
     user_script = ("#!/bin/bash\n#SBATCH --time=08:00:00\n"
                    "#SBATCH --output=/home/tester/my.out\nsrun python t.py\n")
