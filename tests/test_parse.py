@@ -143,6 +143,19 @@ def test_parse_sacct_filters_steps():
     assert rows[1]["exit_code"] == "0:125"
 
 
+def test_parse_sacct_rolls_up_batch_max_rss():
+    # 최상위 잡 라인의 max_rss 가 비어있고 .batch 에 있을 때 롤업된다
+    text = (
+        "680|abx-e2e-1|COMPLETED|0:0|00:00:00||billing=2,cpu=2,gres/gpu=1,mem=60000M,node=1\n"
+        "680.batch|batch|COMPLETED|0:0|00:00:00|3520K|cpu=2,gres/gpu=1,mem=60000M,node=1\n"
+        "680.extern|extern|COMPLETED|0:0|00:00:00|0|billing=2,cpu=2,gres/gpu=1,mem=60000M,node=1\n"
+    )
+    rows = parse.parse_sacct(text)
+    assert len(rows) == 1
+    assert rows[0]["job_id"] == "680"
+    assert rows[0]["max_rss"] == "3520K"
+
+
 def test_parse_scontrol_job_keyvalue():
     text = (
         "JobId=101 JobName=train.py UserId=alice(1001) GroupId=researchers(2000)\n"

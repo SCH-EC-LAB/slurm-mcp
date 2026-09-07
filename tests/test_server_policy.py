@@ -57,3 +57,45 @@ def test_scope는_정책에서_검증된다(_fake_cluster):
     assert "l40" not in ok["gpu_types"]      # 정책 스코프가 제외
     all_ = server.gpu_availability(scope="all")
     assert "l40" in all_["gpu_types"]
+
+
+def test_get_job_log_fallback_purged_job(monkeypatch, tmp_path):
+    """scontrol 에서 purge 되어도 sacct + 파일시스템 폴백으로 본인 로그를 읽는다."""
+    fake_home = str(tmp_path)
+    monkeypatch.setattr(server, "HOME", fake_home)
+
+    # 임시 로그 파일 생성: slurm-purged-job-777.out
+    log_file = tmp_path / "slurm-purged-job-777.out"
+    log_file.write_text("line 1\nline 2: training finished\n")
+
+    def mock_run(cmd, args, **kwargs):
+        from slurm_mcp.slurmcmd import CmdResult
+        if cmd == "scontrol":
+            return CmdResult(1, "", "slurm_load_jobs error: Invalid job id specified")
+        if cmd == "sacct":
+            return CmdResult(0, f"777|purged-job|COMPLETED|{server.USER}|{fake_home}\n", "")
+        return CmdResult(0, "", "")
+
+    monkeypatch.setattr(server, "run", mock_run)
+    res = server.get_job_log("777")
+    assert "error" not in res
+    assert res["state"] == "COMPLETED"
+    assert "training finished" in res["content"]
+
+
+def test_get_job_log_rejects_other_user(monkeypatch, tmp_path):
+    """sacct 에서 잡 소유자가 타인이면 접근을 거부한다."""
+    fake_home = str(tmp_path)
+    monkeypatch.setattr(server, "HOME", fake_home)
+
+    def mock_run(cmd, args, **kwargs):
+        from slurm_mcp.slurmcmd import CmdResult
+        if cmd == "scontrol":
+            return CmdResult(1, "", "slurm_load_jobs error: Invalid job id specified")
+        if cmd == "sacct":
+            return CmdResult(0, f"888|other-job|COMPLETED|someone_else|{fake_home}\n", "")
+        return CmdResult(0, "", "")
+
+    monkeypatch.setattr(server, "run", mock_run)
+    res = server.get_job_log("888")
+    assert "error" in res and "본인" in res["error"]
