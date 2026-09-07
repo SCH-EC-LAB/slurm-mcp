@@ -19,10 +19,13 @@ from __future__ import annotations
 import getpass
 import hashlib
 import os
+import re
+import time as _time   # submit_job 의 `time` 파라미터가 모듈을 가리므로 별칭
+import uuid
 
 from fastmcp import FastMCP
 
-from . import config, availability, parse, placement, submit
+from . import config, availability, decisions, parse, placement, submit
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -106,6 +109,38 @@ def _run_sbatch(payload: dict, rr: submit.RenderResult) -> dict:
     LIMITER.record(job_id)
     payload.update(job_id=job_id, submitted=True)
     return payload
+
+
+def _ms(t0: float) -> float:
+    return round((_time.monotonic() - t0) * 1000, 1)
+
+
+def _ev(t0: float, event: str, **fields) -> None:
+    """submit_job 관측 이벤트 — 호출 시작부터의 경과(ms)를 항상 붙인다(M9 실사용 소스)."""
+    decisions.log_event(event, elapsed_ms=_ms(t0), **fields)
+
+
+def _script_sha(rr: submit.RenderResult) -> str | None:
+    try:
+        return hashlib.sha256(rr.script.encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_JOBNAME_RE = re.compile(r"^#SBATCH\s+(?:--job-name=|-J\s*)(\S+)", re.MULTILINE)
+
+
+def _effective_job_name(rr: submit.RenderResult, spec: submit.SubmitSpec) -> str | None:
+    """회계(sacct)에 남을 잡 이름. command 모드는 렌더러가 넣은 값, script 모드는 스크립트의
+    디렉티브(없으면 None — Slurm 이 'sbatch' 로 남긴다). 관측 로그용이라 실패해도 None."""
+    try:
+        jn = rr.directives.get("job_name")
+        if jn is None and spec.script:
+            m = _JOBNAME_RE.search(spec.script)
+            jn = m.group(1) if m else None
+        return jn
+    except Exception:  # noqa: BLE001
+        return None
 
 
 @mcp.tool(annotations=READ, description="현재 대기·실행 중인 Slurm 잡 큐를 조회한다. user/partition으로 필터 가능.")
@@ -249,6 +284,9 @@ def submit_job(
     partition: str | None = None,   # 고급: 지정 시 배치 두뇌 우회(v1 경로), gpus=0 허용
     dry_run: bool = False,
 ) -> dict:
+    call_id = uuid.uuid4().hex[:12]   # 이 호출의 관측 이벤트를 묶는 키(decisions.jsonl)
+    t0 = _time.monotonic()             # 호출 오버헤드(M9) 실측 기준점
+
     # 1) 이스케이프 경로: partition 명시 → 배치 두뇌·occupancy·캐시 없이 v1 그대로.
     if partition is not None:
         spec = submit.SubmitSpec(
@@ -257,7 +295,16 @@ def submit_job(
         )
         rr = submit.render(spec, HOME)
         payload = _base_payload(rr, dry_run)
+        jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
+        _ev(t0, 
+            "placement", call_id=call_id, user=USER, path="escape", requested_gpu=None,
+            gpus=gpus, decision="escape", gpu_type=None, partition=partition, node_hint=None,
+            failed_over=False, queued=False, excluded_nodes=[], reason="partition 명시 — 두뇌 우회",
+            job_name=jn, dry_run=dry_run, script_sha256=sha,
+        )
         if rr.rejected:
+            _ev(t0, "rejected", call_id=call_id, user=USER, path="escape",
+                                rejections=payload["rejections"], job_name=jn, script_sha256=sha, dry_run=dry_run)
             payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고."
             return payload
         if dry_run:
@@ -266,8 +313,14 @@ def submit_job(
         _run_sbatch(payload, rr)
         if payload.get("submitted"):
             jid = payload["job_id"]
+            _ev(t0, "submitted", call_id=call_id, user=USER, path="escape",
+                                job_id=str(jid), job_name=jn, partition=partition,
+                                decision="escape", failed_over=False, script_sha256=sha, dry_run=dry_run)
             payload["note"] = (f"제출됨(partition={partition}). get_job_status('{jid}')로 상태, "
                                f"get_job_log('{jid}')로 로그 확인.")
+        else:
+            _ev(t0, "submit_failed", call_id=call_id, user=USER, path="escape",
+                                error=payload.get("error"), job_name=jn, dry_run=dry_run)
         return payload
 
     # 2) 두뇌 경로는 GPU 잡 전용(조용한 보정 금지 — 명시 요청을 묵살하지 않음).
@@ -283,6 +336,7 @@ def submit_job(
         avail.setdefault("hint", "이 노드가 submit host(slurmctld 접근)인지 확인하세요.")
         return avail
     occupancy = avail["gpu_types"]
+    excluded = decisions.excluded_nodes(avail)   # fail-closed 로 빠진 노드(관측용)
 
     # 4) 배치 결정(순수 두뇌). 정책은 여기서 해석한다 — availability가 sinfo를 이미
     #    읽었으므로 정책 파일이 없어도 자동 발견 결과가 캐시돼 있다.
@@ -296,9 +350,17 @@ def submit_job(
 
     # 5) 결정 분기.
     if plc["decision"] in ("invalid", "infeasible"):
+        _ev(t0, "infeasible", call_id=call_id, user=USER, path="brain",
+                            requested_gpu=gpu, gpus=gpus, decision=plc["decision"],
+                            reason=plc.get("reason"), excluded_nodes=excluded,
+                            job_name=job_name, dry_run=dry_run)
         return {"error": plc["reason"], "placement": plc, "occupancy": occupancy,
                 "availability_warnings": avail["warnings"]}
     if plc["decision"] == "none":
+        _ev(t0, "all_full", call_id=call_id, user=USER, path="brain",
+                            requested_gpu=gpu, gpus=gpus, reason=plc.get("reason"),
+                            excluded_nodes=excluded, queue_if_full=queue_if_full,
+                            job_name=job_name, dry_run=dry_run)
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출"}
@@ -311,6 +373,10 @@ def submit_job(
                 continue
             hit = next((p for p in guard.deny_paths if p in val), None)
             if hit:
+                _ev(t0, "guard", call_id=call_id, user=USER, path="brain",
+                                    requested_gpu=gpu, gpu_type=plc.get("gpu_type"),
+                                    partition=plc.get("partition"), message=guard.message, hit=hit,
+                                    job_name=job_name, dry_run=dry_run)
                 return {"error": (f"{plc['gpu_type']}: {guard.message} "
                                   f"(요청이 '{hit}'를 참조) — 경로를 바꾸거나 다른 GPU를 지정하세요."),
                         "placement": plc, "occupancy": occupancy,
@@ -330,7 +396,17 @@ def submit_job(
         failed_over=plc["failed_over"], queued=plc["queued"],
         occupancy=occupancy, availability_warnings=avail["warnings"],
     )
+    jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
+    _ev(t0, 
+        "placement", call_id=call_id, user=USER, path="brain", requested_gpu=gpu, gpus=gpus,
+        decision=plc["decision"], gpu_type=plc.get("gpu_type"), partition=plc["partition"],
+        node_hint=plc.get("node_hint"), failed_over=plc["failed_over"], queued=plc["queued"],
+        excluded_nodes=excluded, reason=plc.get("reason"), job_name=jn, dry_run=dry_run,
+        script_sha256=sha,
+    )
     if rr.rejected:
+        _ev(t0, "rejected", call_id=call_id, user=USER, path="brain",
+                            rejections=payload["rejections"], job_name=jn, script_sha256=sha, dry_run=dry_run)
         payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고."
         return payload
 
@@ -344,6 +420,9 @@ def submit_job(
         return payload
     cached = _PLACEMENT_CACHE.get(key)
     if cached is not None and cached != current:
+        _ev(t0, "placement_changed", call_id=call_id, user=USER, path="brain",
+                            requested_gpu=gpu, approved=list(cached), current=list(current),
+                            job_name=jn, dry_run=dry_run)
         _cache_put(key, current)   # 현재값으로 갱신 → 재호출 시 일치하면 제출되는 재승인 루프
         return {
             "placement_changed": True,
@@ -359,12 +438,19 @@ def submit_job(
     if payload.get("submitted"):
         _PLACEMENT_CACHE.pop(key, None)   # 승인 재사용 방지
         jid = payload["job_id"]
+        _ev(t0, "submitted", call_id=call_id, user=USER, path="brain",
+                            job_id=str(jid), job_name=jn, partition=plc["partition"],
+                            decision=plc["decision"], failed_over=plc["failed_over"],
+                            script_sha256=sha, dry_run=dry_run)
         if plc["decision"] == "queue":
             summary = "전 후보 사용 중이라 큐 대기로 제출됨(PENDING) — 자리 나면 자동 실행."
         else:
             summary = plc["reason"]
         payload["note"] = (f"{summary} get_job_status('{jid}')로 상태, "
                            f"get_job_log('{jid}')로 로그 확인.")
+    else:
+        _ev(t0, "submit_failed", call_id=call_id, user=USER, path="brain",
+                            error=payload.get("error"), job_name=jn, dry_run=dry_run)
     return payload
 
 

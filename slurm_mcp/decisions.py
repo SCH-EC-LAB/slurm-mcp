@@ -13,6 +13,9 @@
 퍼미션: 개인 홈 아래에 디렉토리 700 / 파일 600으로 만든다. NFS 공유 홈이라 borg
 백업에 자동 편승한다(별도 백업 경로 불필요).
 
+v3.2(2026-09-06) 확장: `submit_job`의 배치 결정·거부·제출을 같은 파일에 이벤트로 남긴다
+(`log_event`). 한 호출의 이벤트는 `call_id`로 묶인다. 설계 `설계-MCP지표수집-v3.2` §4.
+
 env:
 - `SLURM_MCP_DECISIONS=0` — 기록 끄기(그 외 값/미설정은 켜짐).
 - `SLURM_MCP_DECISIONS_DIR` — 로그 디렉토리 재정의(기본 `~/.slurm-mcp`). 테스트용.
@@ -103,3 +106,26 @@ def _chmod(target: Path, mode: int) -> None:
             os.chmod(target, mode)
     except OSError:
         pass  # 퍼미션 조정 실패는 기록 자체를 막지 않는다
+
+
+def excluded_nodes(avail: dict) -> list:
+    """fail-closed 로 배정 후보에서 빠진 노드 이름 — `ssh_occupied=True`(agent 가 Slurm 밖 점유를 봄).
+    `merge_free` 는 이 경우 free=0 으로 내리므로 두뇌는 그 노드를 고르지 않는다. 관측용, 실패 시 []."""
+    try:
+        return [n.get("node") for n in (avail.get("nodes") or []) if n.get("ssh_occupied")]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def log_event(event: str, **fields) -> None:
+    """`submit_job` 계열 이벤트 한 건. `log_decision` 과 같은 파일·같은 불변식(절대 fail-silent).
+
+    이벤트: placement / rejected / guard / all_full / infeasible / placement_changed /
+    submitted / submit_failed. 공통 필드 `call_id`(호출 단위 조인 키)·`user`·`path`(brain|escape).
+    `placement` 는 결정을, 나머지는 그 결정의 결과를 남긴다. 실험 메타(팔·과제·상태)는 여기 없다 —
+    `job_name` 접두사로 런처가 인코딩한다(MCP 는 실험을 모른다).
+    """
+    try:
+        log_decision(event, dict(fields))
+    except Exception:  # noqa: BLE001
+        pass
