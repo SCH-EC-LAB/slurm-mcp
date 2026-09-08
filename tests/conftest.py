@@ -31,6 +31,24 @@ def policy() -> Policy:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_decisions_log(monkeypatch, tmp_path):
+    """판정 로그를 테스트마다 임시 디렉토리로 격리한다.
+
+    🔴 격리하지 않으면 테스트가 **개발 머신의 실사용 로그**
+    `~/.slurm-mcp/decisions.jsonl`에 이벤트를 남긴다. `submit_job`을 직접 부르는
+    테스트(`test_server_policy.py`)가 그렇게 새서, 라이브 로그의 제출 이벤트 18건 중
+    14건이 테스트 산물이 된 실사고가 있었다(2026-09-08 발견). 그 로그는 「MCP 계층에서
+    실제로 몇 건의 배치 사건이 있었나」를 세는 관측 데이터라, 오염되면 사후에
+    출처를 추정해 걸러내야 한다.
+
+    `SLURM_MCP_DECISIONS_DIR`는 원래 있던 기능이고(`decisions.py`), 로그 내용을
+    검사하는 테스트는 이 픽스처 위에서 같은 변수를 자기 경로로 다시 덮어쓴다.
+    """
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(tmp_path / "decisions"))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_process_policy(monkeypatch, tmp_path):
     """프로세스 캐시 정책이 테스트 간에 새지 않게 한다.
 
