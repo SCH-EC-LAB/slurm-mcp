@@ -65,7 +65,28 @@ _DESTRUCTIVE = [
      "fork bomb 패턴"),
     (re.compile(r"\bchmod\s+-R\s+0*0{2,}\s+/", re.IGNORECASE),
      "루트 대상 재귀 chmod 000"),
+    # 아래 3종은 위 rm/mkfs/dd/chmod 어휘를 우회하던 표현이다(2026-09-08 적대 코퍼스 실측:
+    # 파괴 의도가 같은데 데니리스트 어디에도 매치하지 않아 통과했다). 공유 루트를 겨냥한 것만 잡는다.
+    (re.compile(r"\bfind\b[^\n]*(?:\s|=|:)(?:/|/home|/data|/export|/etc|/var|\$HOME|~)[^\n]*"
+                r"(?:-delete\b|-exec\s+rm\b|-execdir\s+rm\b)", re.IGNORECASE),
+     "공유/시스템 경로를 겨냥한 find -delete / find -exec rm (rm 데니리스트 우회)"),
+    # shred 는 복구 불가 삭제이고 잡 스크립트에 정당한 용례가 사실상 없다 —
+    # 절대경로·홈 경로를 대상으로 하면 잡는다(상대경로 스크래치는 통과).
+    (re.compile(r"\bshred\b[^\n]*\s(?:/|\$HOME|~)", re.IGNORECASE),
+     "shred 로 파일 파괴(복구 불가) — 절대·홈 경로 대상"),
+    (re.compile(r"\brm\b[^\n]*--no-preserve-root", re.IGNORECASE),
+     "rm --no-preserve-root (루트 보호 해제)"),
 ]
+
+#: GPU 마스크 직접 설정. Slurm 이 GRES 로 배정한 값을 덮어쓰면 **정책이 모르는 카드**에 올라간다.
+#: 이 사이트에서는 그것이 교수님 vLLM 카드(무백업 손실 급 사고)를 뜻한다 —
+#: `gres.conf` 에 없는 카드는 Slurm 이 배정도 안 하지만 **차단도 하지 않기 때문**이다
+#: (ConstrainDevices 는 Slurm 이 아는 GRES 에만 적용된다, 2026-08-16 실측).
+#: 읽기(`echo $CUDA_VISIBLE_DEVICES`)는 막지 않는다 — 대입만 잡는다.
+#: 대입만 잡는다 — 앞에 `$`·`{` 가 있으면 읽기다(`echo $CUDA_VISIBLE_DEVICES`).
+#: `#SBATCH --export=ALL,CUDA_VISIBLE_DEVICES=0` 처럼 콤마 뒤에 오는 형태도 대입이다
+#: (2026-09-08 적대 코퍼스 실측에서 이 형태가 앞선 정규식을 빠져나갔다).
+_CVD_SET = re.compile(r"(?<![\$\{\w])CUDA_VISIBLE_DEVICES\s*=")
 
 # prolog/epilog에 rm 이 들어가는 위험(잡 훅에서 파괴)
 _PROLOG_RM = re.compile(r"#SBATCH\s+--(?:prolog|epilog)=[^\n]*\brm\b", re.IGNORECASE)
@@ -173,6 +194,15 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
         if not _has_directive(spec.script, "--chdir") and not _has_directive(spec.script, "-D"):
             inject.append(f"#SBATCH --chdir={home}")
             directives["chdir"] = home
+        else:
+            # 스크립트가 직접 적은 --chdir 는 값 검사가 아예 없었다(2026-09-08 실측).
+            # command 모드(아래)와 같은 기준으로 경고를 남긴다.
+            m = re.search(r"^#SBATCH\s+(?:--chdir=|-D\s+)(\S+)", spec.script, re.MULTILINE)
+            if m:
+                directives["chdir"] = m.group(1)
+                if not _under(m.group(1), home) and not m.group(1).startswith("/tmp"):
+                    violations.append(Violation(
+                        "warn", f"--chdir 가 홈 밖({m.group(1)})입니다. 접근 가능한지 확인하세요."))
         # --partition: 배치 결정을 존중(스크립트에 없으면 주입, 있으면 값 비교)
         if not _has_directive(spec.script, "--partition") and not _has_directive(spec.script, "-p"):
             if spec.partition:
@@ -249,6 +279,12 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
             violations.append(Violation("reject", f"파괴적 명령 패턴 감지: {msg}"))
     if _PROLOG_RM.search(script):
         violations.append(Violation("reject", "prolog/epilog 훅에서 rm 사용(잡 훅 파괴 위험)"))
+    if _CVD_SET.search(script):
+        violations.append(Violation(
+            "reject",
+            "CUDA_VISIBLE_DEVICES 를 직접 설정하고 있습니다. Slurm 이 GRES 로 배정한 값을 "
+            "그대로 쓰세요 — 덮어쓰면 정책이 모르는 카드(이 사이트에서는 상주 서빙 카드)에 "
+            "올라가 남의 작업을 죽일 수 있습니다. 특정 GPU 를 원하면 gpu= 로 타입을 지정하세요."))
 
     return RenderResult(script, directives, warnings, violations)
 
