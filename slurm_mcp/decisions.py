@@ -117,6 +117,42 @@ def excluded_nodes(avail: dict) -> list:
         return []
 
 
+def excluded_detail(avail: dict) -> list:
+    """fail-closed 로 빠진 노드를 **사유와 함께**. `excluded_nodes` 는 이름만 주므로 사후
+    감사에서 「agent 가 점유를 봤다」와 「agent 가 응답하지 않아 보수적으로 뺐다」를 가릴 수 없다.
+
+    - `ssh_occupied` — agent 가 Slurm 밖 점유를 봤다(은폐 점유 의심).
+    - `agent_unreachable` — `confidence="none"`(agent 무응답) 이라 free 를 0 으로 내렸다.
+    관측용이므로 실패해도 예외를 올리지 않는다(빈 리스트)."""
+    out = []
+    try:
+        for n in (avail.get("nodes") or []):
+            if n.get("ssh_occupied"):
+                reason = "ssh_occupied"
+            elif n.get("confidence") == "none":
+                reason = "agent_unreachable"
+            else:
+                continue
+            out.append({"node": n.get("node"), "reason": reason,
+                        "state": n.get("state"), "slurm_free": n.get("slurm_free")})
+    except Exception:  # noqa: BLE001
+        return []
+    return out
+
+
+def seen_free(avail: dict) -> dict:
+    """두뇌가 **본** 가용 현황의 압축 스냅샷 — 타입별 `free/total`.
+
+    사후 감사에서 「두뇌가 잘못 봤다(agent·sinfo 오차)」와 「두뇌가 잘못 골랐다(배치 버그)」를
+    가르려면, 결정 시각의 실제 상태(DCGM 정답지)와 **그때 두뇌 눈에 보인 상태**가 둘 다 필요하다.
+    이벤트 한 줄에 넣을 수 있게 타입별 두 숫자로만 줄인다."""
+    try:
+        return {k: {"free": v.get("free"), "total": v.get("total")}
+                for k, v in (avail.get("gpu_types") or {}).items()}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
 def log_event(event: str, **fields) -> None:
     """`submit_job` 계열 이벤트 한 건. `log_decision` 과 같은 파일·같은 불변식(절대 fail-silent).
 

@@ -12,7 +12,7 @@ import json
 
 import pytest
 
-from slurm_mcp import config, server
+from slurm_mcp import config, decisions, server
 
 COMMON = ("call_id", "user", "path", "job_name", "dry_run", "elapsed_ms")
 
@@ -188,3 +188,53 @@ def test_logging_failure_is_silent(cluster, fake_sbatch, monkeypatch, tmp_path):
     cluster(BOTH_FREE())
     r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-12")
     assert r.get("submitted")
+
+
+# ── 사후 감사 필드(2026-09-08 추가) ────────────────────────────────────────────
+# `abx/audit_placement.py` 가 「두뇌가 본 상태」와 「그 시각의 실제 상태」를 갈라 보려면
+# 이벤트에 후보 풀·본 가용·제외 사유가 있어야 한다. 없으면 감사기가 후보 타입을 가정해야 했다.
+
+def test_placement_event_carries_audit_fields(logdir, cluster, fake_sbatch):
+    """placement 이벤트에 failover_scope·allow_failover·excluded_detail·seen_free 가 실린다."""
+    cluster([_node("n-a", "a6000", 1), _node("n-p", "pro6000", 1, ssh=True)])
+    r = server.submit_job(command="echo hi", gpu="a6000", job_name="audit-fields", dry_run=True)
+    assert "error" not in r, r
+    ev = [e for e in _events(logdir) if e["event"] == "placement"][-1]
+    assert ev["allow_failover"] is True
+    # `failover_scope` 는 스코프 **이름**(문자열)이고, 감사에 필요한 것은 해석된 후보 순서다.
+    assert isinstance(ev["failover_scope"], str) and ev["failover_scope"]
+    assert ev["candidates"] == ["a6000", "pro6000", "l40"]   # 표본 사이트 정책 순서, scope=all
+    # 제외 사유가 이름과 함께 남는다(n-p 는 agent 가 Slurm 밖 점유를 본 노드)
+    assert ev["excluded_nodes"] == ["n-p"]
+    assert ev["excluded_detail"] == [{"node": "n-p", "reason": "ssh_occupied",
+                                      "state": "idle", "slurm_free": 1}]
+    # 두뇌가 본 가용 스냅샷은 타입별 free/total 두 숫자로만(이벤트 한 줄에 들어가야 한다)
+    assert isinstance(ev["seen_free"], dict)
+    for v in ev["seen_free"].values():
+        assert set(v) == {"free", "total"}
+
+
+def test_excluded_detail_splits_two_fail_closed_reasons(monkeypatch, policy):
+    """제외 사유를 「agent 가 점유를 봤다」와 「agent 무응답」으로 가른다 — 이름만으론 못 가린다."""
+    avail = {"gpu_types": {"a6000": {"free": 0, "total": 1}},
+             "nodes": [
+                 {"node": "n1", "ssh_occupied": True, "confidence": "both",
+                  "state": "idle", "slurm_free": 1},
+                 {"node": "n2", "ssh_occupied": False, "confidence": "none",
+                  "state": "idle", "slurm_free": 1},
+                 {"node": "n3", "ssh_occupied": False, "confidence": "both",
+                  "state": "idle", "slurm_free": 1},
+             ]}
+    detail = decisions.excluded_detail(avail)
+    assert [d["node"] for d in detail] == ["n1", "n2"]        # n3 은 제외 대상이 아니다
+    assert [d["reason"] for d in detail] == ["ssh_occupied", "agent_unreachable"]
+    assert decisions.excluded_nodes(avail) == ["n1"]          # 기존 함수는 그대로(회귀)
+    assert decisions.seen_free(avail) == {"a6000": {"free": 0, "total": 1}}
+
+
+def test_audit_helpers_never_raise_on_garbage():
+    """관측용 헬퍼는 이상한 입력에도 예외를 올리지 않는다(제출을 죽이면 안 된다)."""
+    for bad in ({}, {"nodes": None}, {"nodes": [None]}, {"gpu_types": None},
+                {"gpu_types": {"a6000": None}}, {"nodes": "문자열"}):
+        assert decisions.excluded_detail(bad) == [] or isinstance(decisions.excluded_detail(bad), list)
+        assert isinstance(decisions.seen_free(bad), dict)
