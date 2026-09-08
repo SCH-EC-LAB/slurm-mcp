@@ -112,6 +112,14 @@ def _run_sbatch(payload: dict, rr: submit.RenderResult) -> dict:
     return payload
 
 
+def _candidates_for_audit(gpu, allow_failover, scope, pol) -> list | None:
+    """감사용 후보 타입 순서. 관측 전용이므로 실패해도 제출을 죽이지 않는다(None)."""
+    try:
+        return list(placement.resolve_candidates(gpu, allow_failover, scope, pol))
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _ms(t0: float) -> float:
     return round((_time.monotonic() - t0) * 1000, 1)
 
@@ -399,7 +407,11 @@ def submit_job(
         _ev(t0, "all_full", call_id=call_id, user=USER, path="brain",
                             requested_gpu=gpu, gpus=gpus, reason=plc.get("reason"),
                             excluded_nodes=excluded, queue_if_full=queue_if_full,
-                            job_name=job_name, dry_run=dry_run)
+                            job_name=job_name, dry_run=dry_run,
+                            failover_scope=failover_scope, allow_failover=allow_failover,
+                            candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
+                            seen_free=decisions.seen_free(avail),
+                            excluded_detail=decisions.excluded_detail(avail))
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출"}
@@ -442,6 +454,12 @@ def submit_job(
         node_hint=plc.get("node_hint"), failed_over=plc["failed_over"], queued=plc["queued"],
         excluded_nodes=excluded, reason=plc.get("reason"), job_name=jn, dry_run=dry_run,
         script_sha256=sha,
+        # 사후 감사용(관측 전용, 판단에 쓰지 않는다): 후보 풀·두뇌가 본 가용·제외 사유.
+        # `candidates` 는 스코프 이름이 아니라 **해석된 후보 타입 순서**다 — 이게 없으면 감사기가
+        # 후보 풀을 가정해야 한다(2026-09-08 abx/audit_placement.py 리뷰에서 나온 요구).
+        failover_scope=failover_scope, allow_failover=allow_failover,
+        candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
+        seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
     )
     if rr.rejected:
         _ev(t0, "rejected", call_id=call_id, user=USER, path="brain",
