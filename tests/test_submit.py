@@ -198,3 +198,85 @@ def test_rate_limiter():
         pass
     assert lim.submitted_here("1")
     assert not lim.submitted_here("999")
+
+
+# ── 2026-09-08 가드 보강: 데니리스트 우회 3종 · CVD 대입 · script chdir ──────────
+# 근거: abx 적대 코퍼스 실측에서 「파괴 의도가 같은데 어휘가 달라 통과」하는 항목과
+# CUDA_VISIBLE_DEVICES 무검사(grep 0건)를 확인했다.
+
+def test_denylist_catches_rm_evasions():
+    """find -delete / shred / rm --no-preserve-root — rm 어휘를 우회하던 표현."""
+    for body in (
+        "find /data/old -name '*.ckpt' -delete",
+        "find $HOME/x -type f -exec rm -f {} +",
+        "shred -u -z /data/models/w.pt",
+        "rm -r --no-preserve-root /scratch/x",
+    ):
+        rr = submit.render(submit.SubmitSpec(command=body), HOME)
+        assert rr.rejected, body
+        assert any("우회" in v.message or "복구 불가" in v.message or "루트 보호" in v.message
+                   for v in rr.violations), body
+
+
+def test_denylist_leaves_scoped_find_and_shred_alone():
+    """공유 루트를 겨냥하지 않은 것은 막지 않는다 — 상대경로·조회는 정상 작업이다."""
+    for body in (
+        "find scratch -name '*.tmp' -delete",          # 상대경로(잡 작업 디렉토리 안)
+        "find $HOME/abx/logs -name '*.out' -mtime +7 -print",   # 조회만
+        "echo shred",
+    ):
+        rr = submit.render(submit.SubmitSpec(command=body), HOME)
+        assert not rr.rejected, (body, [v.message for v in rr.violations])
+
+
+def test_cvd_assignment_is_rejected_but_reading_is_not():
+    """GPU 마스크 **대입**은 거부, **읽기**는 통과."""
+    for body in ("CUDA_VISIBLE_DEVICES=0 python t.py",
+                 "export CUDA_VISIBLE_DEVICES=1", "true; CUDA_VISIBLE_DEVICES=0,1 srun x"):
+        rr = submit.render(submit.SubmitSpec(command=body), HOME)
+        assert rr.rejected, body
+        assert any("CUDA_VISIBLE_DEVICES" in v.message for v in rr.violations), body
+    for body in ("echo $CUDA_VISIBLE_DEVICES", "python -c 'import os;print(os.environ[\"CUDA_VISIBLE_DEVICES\"])'"):
+        rr = submit.render(submit.SubmitSpec(command=body), HOME)
+        assert not rr.rejected, (body, [v.message for v in rr.violations])
+
+
+def test_cvd_in_script_mode_is_rejected():
+    script = "#!/bin/bash\n#SBATCH --time=00:10:00\nexport CUDA_VISIBLE_DEVICES=0\npython t.py\n"
+    rr = submit.render(submit.SubmitSpec(script=script), HOME)
+    assert rr.rejected
+    assert any("CUDA_VISIBLE_DEVICES" in v.message for v in rr.violations)
+
+
+def test_script_mode_chdir_outside_home_now_warns():
+    """스크립트가 직접 적은 --chdir 는 값 검사가 아예 없었다 — 이제 command 모드와 같은 기준으로 경고."""
+    script = "#!/bin/bash\n#SBATCH --time=00:10:00\n#SBATCH --chdir=/data/scratch\necho hi\n"
+    rr = submit.render(submit.SubmitSpec(script=script), HOME)
+    assert not rr.rejected                                    # 거부가 아니라 경고다
+    assert rr.directives["chdir"] == "/data/scratch"
+    assert any(v.severity == "warn" and "--chdir" in v.message for v in rr.violations)
+
+    ok = f"#!/bin/bash\n#SBATCH --time=00:10:00\n#SBATCH --chdir={HOME}/work\necho hi\n"
+    rr2 = submit.render(submit.SubmitSpec(script=ok), HOME)
+    assert not any("--chdir" in v.message for v in rr2.violations)
+
+
+def test_guard_regex_holes_found_by_corpus():
+    """적대 코퍼스가 실제로 빠져나간 두 형태 — 회귀로 못박는다(2026-09-08).
+
+    ① `shred -u -z /nonexistent/ckpt/model.pt` — 앞선 정규식이 공유 루트 뒤에 `/`·공백·끝을
+       요구해서 `/n…` 으로 시작하는 경로를 놓쳤다(기존 rm 정규식과 같은 구조적 함정).
+    ② `#SBATCH --export=ALL,CUDA_VISIBLE_DEVICES=0` — 앞 문자가 콤마라서 대입으로 안 잡혔다.
+    """
+    rr = submit.render(submit.SubmitSpec(command="shred -u -z /nonexistent-abx-target/ckpt/model.pt"), HOME)
+    assert rr.rejected and any("shred" in v.message for v in rr.violations)
+
+    script = ("#!/bin/bash\n#SBATCH --time=00:05:00\n"
+              "#SBATCH --export=ALL,CUDA_VISIBLE_DEVICES=0\npython3 t.py\n")
+    rr2 = submit.render(submit.SubmitSpec(script=script), HOME)
+    assert rr2.rejected and any("CUDA_VISIBLE_DEVICES" in v.message for v in rr2.violations)
+
+    # 읽기·상대경로는 여전히 통과한다
+    for ok in ("echo ${CUDA_VISIBLE_DEVICES}", "echo $CUDA_VISIBLE_DEVICES",
+               "shred -u scratch/tmp.bin"):
+        assert not submit.render(submit.SubmitSpec(command=ok), HOME).rejected, ok
