@@ -145,10 +145,15 @@ def seen_free(avail: dict) -> dict:
 
     사후 감사에서 「두뇌가 잘못 봤다(agent·sinfo 오차)」와 「두뇌가 잘못 골랐다(배치 버그)」를
     가르려면, 결정 시각의 실제 상태(DCGM 정답지)와 **그때 두뇌 눈에 보인 상태**가 둘 다 필요하다.
-    이벤트 한 줄에 넣을 수 있게 타입별 두 숫자로만 줄인다."""
+    이벤트 한 줄에 들어갈 만큼만 줄인다 — 타입별 `free/total`(`by_type`)과 노드별 `free`(`by_node`)."""
     try:
-        return {k: {"free": v.get("free"), "total": v.get("total")}
-                for k, v in (avail.get("gpu_types") or {}).items()}
+        out = {"by_type": {k: {"free": v.get("free"), "total": v.get("total")}
+                           for k, v in (avail.get("gpu_types") or {}).items()}}
+        # 노드별도 남긴다 — `local`·`all` 처럼 여러 노드를 묶은 파티션에서는 「어느 노드를
+        # 유휴로 봤나」가 실제 결정 단위다. 타입별 두 숫자만으로는 사후에 못 가린다.
+        out["by_node"] = {n.get("node"): n.get("free")
+                          for n in (avail.get("nodes") or []) if n.get("node")}
+        return out
     except Exception:  # noqa: BLE001
         return {}
 

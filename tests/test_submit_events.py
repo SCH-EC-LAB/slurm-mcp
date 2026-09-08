@@ -208,10 +208,13 @@ def test_placement_event_carries_audit_fields(logdir, cluster, fake_sbatch):
     assert ev["excluded_nodes"] == ["n-p"]
     assert ev["excluded_detail"] == [{"node": "n-p", "reason": "ssh_occupied",
                                       "state": "idle", "slurm_free": 1}]
-    # 두뇌가 본 가용 스냅샷은 타입별 free/total 두 숫자로만(이벤트 한 줄에 들어가야 한다)
-    assert isinstance(ev["seen_free"], dict)
-    for v in ev["seen_free"].values():
+    # 두뇌가 본 가용 스냅샷 — 타입별 free/total + 노드별 free(이벤트 한 줄에 들어갈 만큼만)
+    assert set(ev["seen_free"]) == {"by_type", "by_node"}
+    for v in ev["seen_free"]["by_type"].values():
         assert set(v) == {"free", "total"}
+    # 이 픽스처는 노드 dict 를 직접 주입해 `availability.merge_free` 를 거치지 않으므로 free 가 그대로다.
+    # 실제 경로에서는 ssh_occupied 노드의 free 가 0 으로 내려간다(control 실측 확인).
+    assert ev["seen_free"]["by_node"] == {"n-a": 1, "n-p": 1}
 
 
 def test_excluded_detail_splits_two_fail_closed_reasons(monkeypatch, policy):
@@ -229,7 +232,10 @@ def test_excluded_detail_splits_two_fail_closed_reasons(monkeypatch, policy):
     assert [d["node"] for d in detail] == ["n1", "n2"]        # n3 은 제외 대상이 아니다
     assert [d["reason"] for d in detail] == ["ssh_occupied", "agent_unreachable"]
     assert decisions.excluded_nodes(avail) == ["n1"]          # 기존 함수는 그대로(회귀)
-    assert decisions.seen_free(avail) == {"a6000": {"free": 0, "total": 1}}
+    assert decisions.seen_free(avail) == {
+        "by_type": {"a6000": {"free": 0, "total": 1}},
+        # 노드별 — `local`·`all` 처럼 묶인 파티션에서 어느 노드를 유휴로 봤는지 사후에 가리려면 필요하다
+        "by_node": {"n1": None, "n2": None, "n3": None}}
 
 
 def test_audit_helpers_never_raise_on_garbage():
