@@ -200,3 +200,96 @@ def test_sinfo_error_writes_nothing(decisions_dir, monkeypatch):
     result = availability.collect()
     assert "error" in result
     assert not decisions_dir.exists()
+
+
+# ── 공유 사본(사이트 수집용) — 2026-09-09 추가 ────────────────────────────────
+# 개인 로그가 0600 이라 **남의 계정 로그를 아무도 못 읽는다**. 여러 사람이 쓰는 사이트에서
+# "MCP 계층에서 몇 건의 배치 사건이 있었나"를 셀 수 없었다. 공유 사본으로 해결하되,
+# 남이 읽는 파일이므로 나가는 필드를 화이트리스트로 고정한다.
+
+def _shared_rows(shared, user="tester"):
+    p = shared / f"{user}.jsonl"
+    return [json.loads(l) for l in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_shared_copy_is_written_next_to_private_log(tmp_path, monkeypatch):
+    priv, shared = tmp_path / "priv", tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(priv))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(shared))
+    decisions.log_decision("placement", {"user": "tester", "job_name": "abx-1",
+                                         "partition": "a6000", "decision": "target"})
+    assert (priv / "decisions.jsonl").exists()          # 개인 로그는 그대로
+    rows = _shared_rows(shared)
+    assert len(rows) == 1 and rows[0]["job_name"] == "abx-1" and rows[0]["partition"] == "a6000"
+    assert oct((shared / "tester.jsonl").stat().st_mode & 0o777) == "0o644"   # 수집자가 읽어야 한다
+
+
+def test_shared_copy_omits_user_supplied_text(tmp_path, monkeypatch):
+    """🔴 남이 읽는 파일이다 — 사용자가 친 경로·거부 메시지가 나가면 안 된다."""
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(tmp_path / "priv"))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(shared))
+    decisions.log_decision("guard", {"user": "tester", "job_name": "j",
+                                     "message": "정책 메시지", "hit": "/data/mine/secret"})
+    decisions.log_decision("rejected", {"user": "tester", "job_name": "j2",
+                                        "rejections": ["파괴 패턴: /home/me/x", "두 번째"]})
+    blob = json.dumps(_shared_rows(shared), ensure_ascii=False)
+    for leaked in ("/data/mine/secret", "정책 메시지", "/home/me/x"):
+        assert leaked not in blob, leaked
+    rows = _shared_rows(shared)
+    assert rows[0]["guard_hit"] is True          # 걸렸다는 사실은 센다
+    assert rows[1]["rejections_n"] == 2          # 몇 건인지도 센다
+    assert "hit" not in rows[0] and "message" not in rows[0] and "rejections" not in rows[1]
+
+
+def test_shared_copy_can_be_opted_out_and_kill_switch_kills_both(tmp_path, monkeypatch):
+    priv, shared = tmp_path / "priv", tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(priv))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(shared))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED", "0")     # 공유만 끈다
+    decisions.log_decision("placement", {"user": "tester", "job_name": "a"})
+    assert (priv / "decisions.jsonl").exists() and not _shared_rows(shared)
+
+    monkeypatch.delenv("SLURM_MCP_DECISIONS_SHARED")
+    monkeypatch.setenv("SLURM_MCP_DECISIONS", "0")            # 전체 킬 스위치
+    decisions.log_decision("placement", {"user": "tester", "job_name": "b"})
+    assert not _shared_rows(shared)
+    assert len((priv / "decisions.jsonl").read_text().splitlines()) == 1   # 안 늘었다
+
+
+def test_shared_failure_never_breaks_private_log_or_submit(tmp_path, monkeypatch):
+    """공유 디렉토리가 막혀 있어도 개인 로그는 남고 예외는 새지 않는다."""
+    priv = tmp_path / "priv"
+    blocked = tmp_path / "blocked"
+    blocked.mkdir(mode=0o500)                                  # 쓰기 불가
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(priv))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(blocked / "sub"))
+    decisions.log_decision("placement", {"user": "tester", "job_name": "a"})   # 예외 없이 통과
+    assert (priv / "decisions.jsonl").exists()
+
+
+def test_shared_dir_comes_from_site_config_when_env_absent(tmp_path, monkeypatch):
+    """사이트 설정 파일 하나로 전 계정에 적용된다 — 계정마다 env 를 심지 않아도 된다."""
+    monkeypatch.delenv("SLURM_MCP_DECISIONS_SHARED_DIR", raising=False)
+    monkeypatch.delenv("SLURM_MCP_DECISIONS_SHARED", raising=False)
+    cfg = tmp_path / "site.json"
+    cfg.write_text(json.dumps({"shared_decisions_dir": str(tmp_path / "s")}))
+    monkeypatch.setattr(decisions, "SITE_CONFIG_PATH", str(cfg))
+    assert decisions.shared_dir() == tmp_path / "s"
+    monkeypatch.setattr(decisions, "SITE_CONFIG_PATH", str(tmp_path / "없음.json"))
+    assert decisions.shared_dir() is None                      # 설정 없는 사이트가 정상
+    cfg.write_text("{깨진 json")
+    monkeypatch.setattr(decisions, "SITE_CONFIG_PATH", str(cfg))
+    assert decisions.shared_dir() is None                      # 깨져도 조용히 끈다(제출을 막지 않는다)
+
+
+def test_user_name_in_filename_is_sanitised(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(tmp_path / "priv"))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(shared))
+    for who in ("../../etc/passwd", ".hidden", "a b;rm -rf x"):
+        decisions.log_decision("placement", {"user": who, "job_name": "a"})
+    names = sorted(p.name for p in shared.iterdir())
+    # 경로 구분자·공백·메타문자가 지워지고, 앞의 점도 털린다(숨김 파일이면 수집에서 빠진다)
+    assert names == ["abrm-rfx.jsonl", "etcpasswd.jsonl", "hidden.jsonl"], names
+    assert not any(n.startswith(".") or "/" in n for n in names)

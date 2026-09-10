@@ -22,6 +22,7 @@ env:
 """
 from __future__ import annotations
 
+import getpass
 import json
 import logging
 import os
@@ -34,6 +35,30 @@ DEFAULT_DIR = "~/.slurm-mcp"
 FILENAME = "decisions.jsonl"
 DIR_MODE = 0o700
 FILE_MODE = 0o600
+
+# ── 공유 사본(사이트 수집용) ─────────────────────────────────────────────────
+# 개인 로그는 홈에 0600 으로 쌓인다 — **본인만 읽는다.** 그래서 여러 사람이 쓰는
+# 사이트에서는 "MCP 계층에서 실제로 몇 건의 배치 사건이 있었나"를 아무도 셀 수 없었다
+# (2026-09-09 발견: 다른 계정의 로그를 못 읽으니 관리자도 집계 불가).
+# 해결: 사이트가 공유 디렉토리를 지정하면 **같은 이벤트의 축약 사본**을 거기에도 남긴다.
+#   <공유>/<계정>.jsonl  (파일 0644, 각자 자기 파일에만 append)
+# 개인 로그는 그대로 두고 형식도 바꾸지 않는다 — 공유본은 추가일 뿐이다.
+SITE_CONFIG_PATH = "/etc/slurm-mcp/site.json"   # root 가 관리. 한 번 두면 전 계정에 적용된다
+SHARED_ENV = "SLURM_MCP_DECISIONS_SHARED_DIR"   # 이 환경변수가 사이트 설정을 이긴다(테스트·임시)
+SHARED_OFF_ENV = "SLURM_MCP_DECISIONS_SHARED"   # "0" 이면 공유본만 끈다(개인 로그는 계속)
+SHARED_FILE_MODE = 0o644                        # 수집자가 읽어야 한다
+
+#: 🔴 공유본에 넣는 필드 **화이트리스트**. 남의 계정이 읽을 수 있는 파일이므로
+#: 「무엇이 나가는가」를 목록으로 고정한다. 명령·스크립트 본문은 애초에 로그에 없고
+#: (해시만 남는다), 사용자가 친 경로가 섞일 수 있는 필드(`hit`·`rejections`·`message`)는
+#: 여기서 뺀다 — 대신 개수만 남겨 「거부가 있었다」는 사실은 셀 수 있게 한다.
+SHARED_FIELDS = (
+    "ts", "event", "user", "call_id", "elapsed_ms", "path",
+    "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
+    "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
+    "candidates", "seen_free", "excluded_nodes", "excluded_detail",
+    "dry_run", "job_name", "job_id", "script_sha256", "nodes",
+)
 
 # 한 줄에 남길 노드 필드. availability 노드 dict의 부분집합(전체를 그대로 쓰지 않는 건
 # 스키마를 계약으로 고정해 두려는 것 — 판정과 무관한 필드가 늘어도 로그는 안 흔들린다).
@@ -57,6 +82,49 @@ def log_dir() -> Path:
 
 def log_path() -> Path:
     return log_dir() / FILENAME
+
+
+def _site_config() -> dict:
+    """사이트 공통 설정(`/etc/slurm-mcp/site.json`). 없거나 깨졌으면 빈 dict."""
+    try:
+        with open(SITE_CONFIG_PATH, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001 — 설정이 없는 사이트가 정상이다
+        return {}
+
+
+def shared_dir() -> Path | None:
+    """공유 사본 디렉토리. 설정이 없거나 꺼져 있으면 None."""
+    if os.environ.get(SHARED_OFF_ENV, "").strip() == "0":
+        return None
+    raw = os.environ.get(SHARED_ENV, "").strip() or _site_config().get("shared_decisions_dir") or ""
+    return Path(str(raw)).expanduser() if raw else None
+
+
+def shared_record(record: dict) -> dict:
+    """공유본 한 줄 — 화이트리스트 필드만. 거부·가드는 개수/여부로만 남긴다."""
+    out = {k: record[k] for k in SHARED_FIELDS if k in record}
+    if "rejections" in record:
+        try:
+            out["rejections_n"] = len(record["rejections"])
+        except Exception:  # noqa: BLE001
+            out["rejections_n"] = None
+    if record.get("event") == "guard":
+        out["guard_hit"] = True     # 어떤 경로에 걸렸는지는 남기지 않는다
+    return out
+
+
+def _append(path: Path, line: str, dir_mode: int, file_mode: int) -> None:
+    """O_APPEND 단일 write. 동시에 여러 세션이 써도 줄이 섞이지 않는다."""
+    path.parent.mkdir(mode=dir_mode, parents=True, exist_ok=True)
+    _chmod(path.parent, dir_mode)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, file_mode)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+    _chmod(path, file_mode)
 
 
 def availability_payload(result: dict) -> dict:
@@ -83,21 +151,23 @@ def log_decision(event: str, payload: dict) -> None:
         record.update(payload)
         line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
 
-        directory = log_dir()
-        directory.mkdir(mode=DIR_MODE, parents=True, exist_ok=True)
-        _chmod(directory, DIR_MODE)
-
-        path = directory / FILENAME
-        # O_APPEND 단일 write — 동시에 여러 세션(per-user stdio N개)이 써도 줄이 섞이지
-        # 않게. mode 인자는 파일이 새로 생길 때만 적용되므로 기존 파일은 아래서 조인다.
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, FILE_MODE)
-        try:
-            os.write(fd, line.encode("utf-8"))
-        finally:
-            os.close(fd)
-        _chmod(path, FILE_MODE)
+        _append(log_dir() / FILENAME, line, DIR_MODE, FILE_MODE)
     except Exception:  # noqa: BLE001 — 관측 로그가 판정을 깨면 안 된다(설계 불변식)
         _log.debug("decisions 로그 기록 실패(무시)", exc_info=True)
+
+    # 공유 사본은 **따로** try 한다 — 공유 디렉토리가 없거나 권한이 막혀도 개인 로그는 남는다.
+    try:
+        d = shared_dir()
+        if d is not None:
+            who = record.get("user") or getpass.getuser()
+            # 경로 구분자를 지워 traversal 을 막고, 앞의 점도 턴다(숨김 파일이 되면 수집에서 빠진다).
+            safe = "".join(c for c in str(who) if c.isalnum() or c in "._-").lstrip(".") or "unknown"
+            shared_line = json.dumps(shared_record(record), ensure_ascii=False, default=str) + "\n"
+            # 디렉토리는 사이트가 만든다(1777 등). 여기서 mode 를 강제하지 않는다 — 남의 것을 건드리지 않게.
+            d.mkdir(parents=True, exist_ok=True)
+            _append(d / f"{safe}.jsonl", shared_line, 0o777, SHARED_FILE_MODE)
+    except Exception:  # noqa: BLE001
+        _log.debug("decisions 공유 사본 기록 실패(무시)", exc_info=True)
 
 
 def _chmod(target: Path, mode: int) -> None:
