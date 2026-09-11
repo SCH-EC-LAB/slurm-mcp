@@ -35,13 +35,24 @@ control이 3.10.12). 의존성을 늘리지 않으려고 stdlib `json`으로 간
 from __future__ import annotations
 
 import json
+import logging
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
 #: 정책 파일 탐색 순서. env가 최우선.
+_log = logging.getLogger(__name__)
+
 POLICY_ENV = "SLURM_MCP_POLICY"
 DEFAULT_POLICY_PATH = Path.home() / ".config" / "slurm-mcp" / "policy.json"
+#: 사이트 공통 정책. 개인 파일이 없을 때 여기를 본다.
+#:
+#: 왜 필요한가 — 개인 홈에만 두면 **정책을 쓴 사람만 도구가 제대로 돈다.** 2026-09-11 실측:
+#: 랩원 둘이 `gpu="pro6000"`·`gpu="a6000"`·`gpu="any"` 를 차례로 시도했는데 전부 거부됐고
+#: (빈 정책이라 "알 수 없는 gpu" / "단일노드 최대 0대"), 결국 `partition=` 직접 지정으로
+#: 우회했다 — 배치 두뇌를 한 번도 못 쓴 채로. 사용자 눈에는 "도구가 GPU 이름을 모른다"로
+#: 보이고, 관리자 계정에서는 재현되지 않아 원인을 찾기 어렵다.
+SITE_POLICY_PATH = Path("/etc/slurm-mcp/policy.json")
 
 #: 모든 타입을 포함하는 예약 스코프 이름.
 SCOPE_ALL = "all"
@@ -173,13 +184,35 @@ class Policy:
         return cls(gpu_types=types, any_partition=any_partition)
 
 
+def policy_candidates(path: str | os.PathLike | None = None) -> list[Path]:
+    """정책 파일 탐색 순서. 앞의 것이 이긴다.
+
+    명시 인자 > `SLURM_MCP_POLICY` > 개인(`~/.config/slurm-mcp/policy.json`) > 사이트(`/etc/slurm-mcp/policy.json`).
+    개인이 사이트를 이기는 순서다 — 사이트 기본값 위에 개인이 덮어쓸 수 있어야 한다.
+    """
+    if path:
+        return [Path(path)]
+    env = os.environ.get(POLICY_ENV, "").strip()
+    if env:
+        return [Path(env)]
+    return [DEFAULT_POLICY_PATH, SITE_POLICY_PATH]
+
+
 def load_policy(path: str | os.PathLike | None = None) -> Policy | None:
-    """정책 파일을 읽는다. 없으면 None(호출측이 자동 발견으로 넘어간다)."""
-    candidate = Path(path) if path else Path(os.environ.get(POLICY_ENV, "")) if os.environ.get(POLICY_ENV) else DEFAULT_POLICY_PATH
-    if not candidate or not candidate.is_file():
-        return None
-    with candidate.open(encoding="utf-8") as f:
-        return Policy.from_dict(json.load(f))
+    """정책 파일을 읽는다. 없으면 None(호출측이 자동 발견으로 넘어간다).
+
+    읽다가 깨진 파일을 만나면 **다음 후보로 넘어간다** — 개인 파일 하나가 망가졌다고
+    사이트 기본값까지 못 쓰게 되면 안 된다. 전부 실패하면 None.
+    """
+    for candidate in policy_candidates(path):
+        if not candidate.is_file():
+            continue
+        try:
+            with candidate.open(encoding="utf-8") as f:
+                return Policy.from_dict(json.load(f))
+        except (OSError, ValueError, KeyError, TypeError):
+            _log.warning("정책 파일을 읽지 못해 건너뜀: %s", candidate, exc_info=True)
+    return None
 
 
 _CACHED: Policy | None = None
