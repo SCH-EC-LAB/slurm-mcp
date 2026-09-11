@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+from pathlib import Path
 from datetime import datetime, timezone
 
 import pytest
@@ -293,3 +294,19 @@ def test_user_name_in_filename_is_sanitised(tmp_path, monkeypatch):
     # 경로 구분자·공백·메타문자가 지워지고, 앞의 점도 털린다(숨김 파일이면 수집에서 빠진다)
     assert names == ["abrm-rfx.jsonl", "etcpasswd.jsonl", "hidden.jsonl"], names
     assert not any(n.startswith(".") or "/" in n for n in names)
+
+
+def test_conftest_isolates_shared_copy_too(tmp_path):
+    """🔴 회귀 잠금 — 공용 픽스처가 **공유 사본도** 임시 경로로 돌리는지.
+
+    개인 로그만 격리하고 공유본을 놔두면 테스트가 사이트 수집함에 그대로 쓴다.
+    2026-09-11 에 실제로 그랬다(pytest 가 공유 수집함에 40줄). 그 40줄 중 셋은
+    잡 이름이 제외 규칙에 안 걸려 논문 지표로 집계될 뻔했다.
+    """
+    shared = os.environ.get("SLURM_MCP_DECISIONS_SHARED_DIR", "")
+    assert shared, "conftest 가 SLURM_MCP_DECISIONS_SHARED_DIR 를 세우지 않았다"
+    assert "/tmp" in shared or "pytest" in shared, f"공유 경로가 임시 경로가 아니다: {shared}"
+    assert "abx-seminar" not in shared, f"공유 경로가 사이트 수집함을 가리킨다: {shared}"
+    # 실제로 써 보고 사이트 경로가 아닌 곳에 떨어지는지 확인
+    decisions.log_decision("placement", {"user": "tester", "job_name": "isolation-check"})
+    assert (Path(shared) / "tester.jsonl").exists()

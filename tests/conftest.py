@@ -46,6 +46,14 @@ def _isolate_decisions_log(monkeypatch, tmp_path):
     """
     monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(tmp_path / "decisions"))
     monkeypatch.delenv("SLURM_MCP_DECISIONS", raising=False)
+    # 🔴 공유 사본도 같이 격리한다. 개인 로그만 돌려놓고 공유본을 놔두면 테스트가
+    #    **사이트 수집함**(/etc/slurm-mcp/site.json 의 shared_decisions_dir)에 그대로 쓴다.
+    #    2026-09-11 실사고: 이 줄이 없어서 pytest 가 공유 수집함에 40줄을 남겼고,
+    #    그중 `foo`·`injected-job-name`·`audit-fields` 는 제외 규칙(abx-·test-·claude-job)에
+    #    걸리지 않아 논문 지표로 집계될 뻔했다. 공유본은 「누가 MCP 를 실제로 썼나」를
+    #    세는 데이터라 한 줄만 섞여도 채택률·사건 수가 틀어진다.
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(tmp_path / "shared"))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS_SHARED", raising=False)
 
 
 @pytest.fixture(autouse=True)
