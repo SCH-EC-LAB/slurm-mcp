@@ -3,6 +3,7 @@ import json
 
 import pytest
 
+from slurm_mcp import config
 from slurm_mcp.config import SCOPE_ALL, Policy, load_policy
 
 SITE = {
@@ -73,3 +74,75 @@ def test_정책이_없으면_이름을_모른다():
     """빈 정책 = 아무 GPU 타입도 모름. 호출측이 invalid로 떨어뜨려야 한다."""
     p = Policy()
     assert p.names == [] and p.get("a6000") is None
+
+
+# ── 사이트 공통 정책 (2026-09-11 추가) ─────────────────────────────────────────
+# 개인 홈에만 두면 정책을 쓴 사람만 도구가 제대로 돈다. 실측: 랩원 둘이 gpu= 를
+# 세 번 시도해 전부 거부당하고 partition= 로 우회했다(배치 두뇌를 한 번도 못 씀).
+
+SITE_SAMPLE = {
+    "gpu_types": [{"name": "a6000", "partition": "a6000", "gres_type": "a6000"}],
+    "any_partition": "local",
+}
+HOME_SAMPLE = {
+    "gpu_types": [{"name": "home-only", "partition": "hp", "gres_type": "hg"}],
+    "any_partition": "homepart",
+}
+
+
+def test_site_policy_is_used_when_user_has_none(tmp_path, monkeypatch):
+    site = tmp_path / "site.json"
+    site.write_text(json.dumps(SITE_SAMPLE), encoding="utf-8")
+    monkeypatch.delenv(config.POLICY_ENV, raising=False)
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", tmp_path / "없음.json")
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", site)
+
+    pol = config.load_policy()
+    assert pol is not None, "개인 정책이 없으면 사이트 정책을 읽어야 한다"
+    assert pol.names == ["a6000"]
+    assert pol.any_partition == "local"
+
+
+def test_user_policy_wins_over_site(tmp_path, monkeypatch):
+    """사이트는 기본값이다 — 개인이 덮어쓸 수 있어야 한다."""
+    site, home = tmp_path / "site.json", tmp_path / "home.json"
+    site.write_text(json.dumps(SITE_SAMPLE), encoding="utf-8")
+    home.write_text(json.dumps(HOME_SAMPLE), encoding="utf-8")
+    monkeypatch.delenv(config.POLICY_ENV, raising=False)
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", home)
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", site)
+
+    assert config.load_policy().names == ["home-only"]
+
+
+def test_env_beats_both(tmp_path, monkeypatch):
+    site, home, env = tmp_path / "s.json", tmp_path / "h.json", tmp_path / "e.json"
+    for f, d in ((site, SITE_SAMPLE), (home, HOME_SAMPLE)):
+        f.write_text(json.dumps(d), encoding="utf-8")
+    env.write_text(json.dumps({"gpu_types": [{"name": "env-only", "partition": "ep", "gres_type": "eg"}]}),
+                   encoding="utf-8")
+    monkeypatch.setenv(config.POLICY_ENV, str(env))
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", home)
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", site)
+
+    assert config.load_policy().names == ["env-only"]
+
+
+def test_broken_user_policy_falls_through_to_site(tmp_path, monkeypatch):
+    """개인 파일 하나가 깨졌다고 사이트 기본값까지 못 쓰게 되면 안 된다."""
+    site, home = tmp_path / "site.json", tmp_path / "home.json"
+    site.write_text(json.dumps(SITE_SAMPLE), encoding="utf-8")
+    home.write_text("{깨진 json", encoding="utf-8")
+    monkeypatch.delenv(config.POLICY_ENV, raising=False)
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", home)
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", site)
+
+    assert config.load_policy().names == ["a6000"]
+
+
+def test_no_policy_anywhere_is_still_none(tmp_path, monkeypatch):
+    """둘 다 없으면 None — 호출측이 자동 발견으로 넘어간다(기존 동작 유지)."""
+    monkeypatch.delenv(config.POLICY_ENV, raising=False)
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", tmp_path / "a.json")
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", tmp_path / "b.json")
+    assert config.load_policy() is None
