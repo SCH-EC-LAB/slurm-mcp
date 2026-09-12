@@ -185,16 +185,19 @@ def gpu_availability(scope: str = "all") -> dict:
     failover 기본 scope='asan'과는 다르다: 그쪽은 자동 배정 대상을 좁히는 것이고,
     여기선 현황을 다 보여준다).
     """
-    pol = config.get_policy()
-    if not pol.has_scope(scope):
-        known = ", ".join(sorted({config.SCOPE_ALL, *pol.scopes}))
-        return {"error": f"알 수 없는 scope='{scope}'. 사용 가능: {known}."}
+    # 🔴 순서가 중요하다. 정책 파일이 없는 사이트에서는 정책을 sinfo 로 자동 발견하는데,
+    # 그 재료를 읽는 것이 availability.collect() 다. 정책을 먼저 물으면 재료 없이 빈 정책이
+    # 나오고, 그 뒤로는 모든 gpu= 이름이 거부된다(2026-09-12 실사고).
     try:
         avail = availability.collect()
     except SlurmUnavailable as e:
         return _err(e)
     if "error" in avail:
         return avail
+    pol = config.get_policy()
+    if not pol.has_scope(scope):
+        known = ", ".join(sorted({config.SCOPE_ALL, *pol.scopes}))
+        return {"error": f"알 수 없는 scope='{scope}'. 사용 가능: {known}."}
     if scope != config.SCOPE_ALL:
         allowed = pol.scope_types(scope)
         avail = {

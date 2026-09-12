@@ -146,3 +146,37 @@ def test_no_policy_anywhere_is_still_none(tmp_path, monkeypatch):
     monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", tmp_path / "a.json")
     monkeypatch.setattr(config, "SITE_POLICY_PATH", tmp_path / "b.json")
     assert config.load_policy() is None
+
+
+# ── 빈 정책을 캐시하면 프로세스가 통째로 망가진다 (2026-09-12 실사고) ──
+
+def _no_policy_files(monkeypatch, tmp_path):
+    """정책 파일이 하나도 없는 계정을 흉내낸다."""
+    monkeypatch.setenv(config.POLICY_ENV, str(tmp_path / "없는파일.json"))
+    config.get_policy(refresh=True)          # 캐시 비우기
+    config._CACHED = None
+
+
+SINFO_ROWS = [
+    {"partition": "a6000", "gres": {"a6000": 2}},
+    {"partition": "pro6000", "gres": {"rtxpro6000": 1}},
+]
+
+
+def test_빈_정책은_캐시되지_않는다(monkeypatch, tmp_path):
+    """nodes 없이 먼저 불려 빈 정책이 나와도, 다음에 nodes 가 오면 복구돼야 한다.
+
+    캐시되면 그 프로세스에서는 모든 gpu= 이름이 "알 수 없는 gpu" 가 되고 되돌릴 방법이 없다.
+    """
+    _no_policy_files(monkeypatch, tmp_path)
+    assert config.get_policy().names == []            # 재료가 없으니 빈 정책
+    assert config.get_policy(SINFO_ROWS).names == ["a6000", "rtxpro6000"]   # 복구된다
+    config._CACHED = None
+
+
+def test_자동_발견_결과는_캐시된다(monkeypatch, tmp_path):
+    """빈 것만 캐시를 안 하는 것이지, 제대로 발견한 정책은 캐시해야 한다."""
+    _no_policy_files(monkeypatch, tmp_path)
+    first = config.get_policy(SINFO_ROWS)
+    assert config.get_policy() is first               # nodes 없이 불러도 그대로
+    config._CACHED = None
