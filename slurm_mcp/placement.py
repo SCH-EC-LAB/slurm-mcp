@@ -90,6 +90,12 @@ def _result(
     }
 
 
+#: 정책이 없을 때 사람이 다음에 뭘 해야 하는지. 메시지마다 다시 적지 않는다.
+POLICY_HINT = ("사이트 정책 /etc/slurm-mcp/policy.json 또는 개인 정책 "
+               "~/.config/slurm-mcp/policy.json 을 만들 것. 그때까지는 partition= 으로 "
+               "직접 지정하면 제출된다.")
+
+
 def _capacity_reason(per_type_max: dict[str, int], cap: int, gpus: int) -> str:
     detail = ", ".join(f"{t} 최대 {m}대" for t, m in per_type_max.items())
     return f"gpus={gpus} > 단일노드 최대 {cap}대 ({detail}) — 큐 대기해도 영원히 못 실행되므로 제안하지 않음"
@@ -167,7 +173,9 @@ def decide(
     if not known_gpu or not p.has_scope(failover_scope) or gpus < 1:
         bad: list[str] = []
         if not known_gpu:
-            bad.append(f"알 수 없는 gpu='{gpu}'")
+            known = ", ".join(p.names) if p.names else "(정책이 비어 있음)"
+            bad.append(f"알 수 없는 gpu='{gpu}' — 아는 이름: {known}"
+                       + ("" if p.names else f". {POLICY_HINT}"))
         if not p.has_scope(failover_scope):
             bad.append(f"알 수 없는 failover_scope='{failover_scope}'")
         if gpus < 1:
@@ -175,6 +183,13 @@ def decide(
         return _result("invalid", reason="잘못된 요청: " + ", ".join(bad))
 
     candidates = resolve_candidates(gpu, allow_failover, failover_scope, p)
+    if not candidates:
+        # 정책이 비어 있으면 cap 이 0 이라 아래 용량 검사가 "단일노드 최대 0대 ()" 로 떨어진다.
+        # 그 문구는 클러스터가 작아서 못 넣는다는 뜻으로 읽히지만 실제 원인은 정책이다 —
+        # 진단이 엉뚱한 곳을 가리키면 쓰는 사람이 몇 시간을 잃는다.
+        return _result("invalid", reason=(
+            "정책에 GPU 타입이 하나도 없다 — 정책 파일이 없고 sinfo 자동 발견도 비었다. "
+            f"{POLICY_HINT}"))
 
     per_type_max = {
         t: max((n.get("total", 0) for n in nodes if n.get("gpu_type") == t), default=0)

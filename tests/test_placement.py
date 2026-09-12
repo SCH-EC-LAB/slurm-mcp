@@ -219,3 +219,36 @@ def test_resolve_candidates_target_first_then_priority_order(policy):
     """target은 scope 밖이어도 항상 첫 후보(복원: R2-2 리팩터 중 유실됐던 케이스)."""
     assert resolve_candidates("pro6000", True, "all", policy) == ["pro6000", "a6000", "l40"]
     assert resolve_candidates("l40", True, "asan", policy) == ["l40", "a6000", "pro6000"]
+
+
+# ── 정책이 비었을 때 진단이 올바른 곳을 가리키는가 (2026-09-12 실사고) ──
+
+def _empty_policy():
+    from slurm_mcp.config import Policy
+    return Policy(gpu_types=(), any_partition="local")
+
+
+def test_빈_정책은_용량_부족으로_보고하지_않는다():
+    """"단일노드 최대 0대" 는 클러스터가 작다는 뜻으로 읽힌다 — 실제 원인은 정책이다."""
+    p = _empty_policy()
+    r = decide(gpu="any", gpus=1, nodes=[_n("node-a", "a6000", 2, 0)], policy=p,
+               allow_failover=True, failover_scope=p.default_scope, queue_if_full=True)
+    assert r["decision"] == "invalid"
+    assert "정책에 GPU 타입이 하나도 없다" in r["reason"]
+    assert "단일노드 최대" not in r["reason"]
+    assert "policy.json" in r["reason"]          # 다음에 뭘 해야 하는지 말해준다
+
+
+def test_모르는_gpu_이름이면_아는_이름을_알려준다(policy):
+    r = _decide(gpu="h100", gpus=1, nodes=[_n("node-a", "a6000", 1, 1)], policy=policy)
+    assert r["decision"] == "invalid"
+    assert "알 수 없는 gpu='h100'" in r["reason"]
+    assert "a6000, pro6000, l40" in r["reason"]   # 뭘 쓸 수 있는지 바로 보인다
+
+
+def test_정책이_비면_모르는_gpu_메시지에도_힌트가_붙는다():
+    p = _empty_policy()
+    r = decide(gpu="a6000", gpus=1, nodes=[_n("node-a", "a6000", 1, 1)], policy=p,
+               allow_failover=True, failover_scope=p.default_scope, queue_if_full=False)
+    assert r["decision"] == "invalid"
+    assert "(정책이 비어 있음)" in r["reason"] and "policy.json" in r["reason"]

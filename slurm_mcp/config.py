@@ -224,6 +224,11 @@ def get_policy(nodes: list[dict] | None = None, *, refresh: bool = False) -> Pol
     `nodes`(sinfo 파싱 결과)를 주면 파일이 없을 때 자동 발견에 쓴다. per-user stdio라
     프로세스가 짧게 살고 클러스터 구성이 그 사이 바뀔 일이 없어 결과를 캐시한다
     (`refresh=True`로 무효화 — 테스트용).
+
+    🔴 **빈 정책은 캐시하지 않는다.** `nodes` 없이 먼저 불리면 자동 발견에 쓸 재료가 없어
+    빈 정책이 나오는데, 그걸 캐시하면 나중에 `nodes` 를 넘겨도 영영 복구되지 않는다. 그러면
+    그 프로세스에서는 모든 `gpu=` 이름이 "알 수 없는 gpu" 가 되고 `any` 는 "단일노드 최대
+    0대" 로 떨어진다 — 도구가 설치돼 있는데도 쓸 수가 없다(2026-09-12 교수님 계정 실사고).
     """
     global _CACHED
     if _CACHED is not None and not refresh:
@@ -231,5 +236,6 @@ def get_policy(nodes: list[dict] | None = None, *, refresh: bool = False) -> Pol
     policy = load_policy()
     if policy is None or not policy.gpu_types:
         policy = Policy.discover(nodes or [])
-    _CACHED = policy
+    if policy.gpu_types:
+        _CACHED = policy
     return policy
