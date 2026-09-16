@@ -12,11 +12,28 @@ euid로 돌므로 이건 보안 경계가 아니라 **footgun 방지**다 — �
 """
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
 import re
+import shlex
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from .config import IdleReclaim
+
+_log = logging.getLogger(__name__)
 
 DEFAULT_TIME = os.environ.get("SLURM_MCP_DEFAULT_TIME", "02:00:00")
+
+#: 잡 안에서 돌 감시자의 설치 위치(홈 기준 상대경로). 홈은 NFS 공유라 control 에 쓰면
+#: 계산 노드에서 같은 절대경로로 보인다 — 노드마다 배포할 필요가 없다.
+WATCHDOG_REL = ".slurm-mcp/bin/idle_watch.py"
+
+#: 감시자를 띄울 인터프리터. **절대경로로 고정한다** — 잡 환경은 제출자 환경을 상속하므로
+#: (`--export=ALL`) `python3` 가 conda/venv 파이썬으로 잡히면 감시자가 그 환경에 묶인다.
+#: 감시자는 stdlib 만 쓰므로 시스템 파이썬이면 충분하다(실측: a6000 3.10.12 / pro6000 3.12.3).
+WATCHDOG_PYTHON = "/usr/bin/python3"
 
 
 @dataclass
@@ -31,6 +48,14 @@ class SubmitSpec:
     job_name: str | None = None
     chdir: str | None = None
     output: str | None = None
+    # ── 유휴 반납(감시자 주입) ────────────────────────────────────────────────
+    # 🔴 render 는 환경을 읽지 않는다. 아래 값은 **서버가 해석해서** 넘긴다
+    #    (정책 로딩·계정·로그 경로는 서버의 관심사고, 렌더러는 순수하게 유지한다).
+    idle_reclaim: IdleReclaim | None = None   # None 이면 감시자를 넣지 않는다
+    call_id: str | None = None                # 제출 호출과 감시자 이벤트를 잇는 키
+    user: str | None = None
+    log_path: str | None = None               # 개인 판정 로그(절대경로)
+    shared_path: str | None = None            # 공유 사본(<공유디렉토리>/<계정>.jsonl)
 
 
 @dataclass
@@ -136,6 +161,92 @@ def _gres_gpu_count(gres: str) -> int | None:
 def _default_output(home: str, job_name: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]", "_", job_name or "job")
     return os.path.join(home, f"slurm-{safe}-%j.out")
+
+
+# ── 유휴 반납 감시자 주입 ─────────────────────────────────────────────────────
+
+def header_end_index(lines: list[str]) -> int:
+    """sbatch 헤더가 끝나는 줄 번호 = **첫 비주석·비공백 줄**의 인덱스.
+
+    🔴 왜 필요한가. sbatch 는 첫 비주석·비공백 줄을 만나는 순간 `#SBATCH` 읽기를 멈춘다.
+    감시자 기동 줄은 주석이 아니라 **명령**이라, 스크립트 모드에서 지금처럼 shebang
+    바로 뒤에 끼우면 그 아래 사용자의 `#SBATCH` 가 통째로 무시된다(--time·--gres 가
+    조용히 사라진다). 그래서 디렉티브 주입이 다 끝난 **최종 스크립트**에서 헤더 끝을
+    다시 찾아 그 앞에 넣는다. 명령 모드도 같은 함수를 쓴다(헤더 뒤, 명령 앞).
+
+    주석만 있는 스크립트면 `len(lines)`(= 끝에 붙인다).
+    """
+    i = 1 if (lines and lines[0].startswith("#!")) else 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped and not stripped.startswith("#"):
+            break
+        i += 1
+    return i
+
+
+def idle_block(spec: SubmitSpec, job_name: str | None = None) -> str:
+    """감시자 기동 두 줄(주석 1 + 명령 1). `spec.idle_reclaim` 이 None 이면 호출하지 않는다.
+
+    - `setsid nohup ... &` — 잡 본체와 무관하게 백그라운드로 띄운다. 잡이 끝나면
+      slurmstepd 가 cgroup 째로 정리하므로 별도 종료 처리는 두지 않는다.
+    - `2>/dev/null` 만 버린다. **stdout 은 그대로 둔다** — 경고 한 줄이 잡의 `--output`
+      파일에 남아야 사용자가 왜 반납됐는지 안다(/dev/null 로 보내면 아무도 못 본다).
+    - 값은 전부 `shlex.quote` — 잡 이름·경로에 공백이나 따옴표가 들어와도 인자가 쪼개지지 않는다.
+    """
+    ir = spec.idle_reclaim
+    assert ir is not None
+    name = job_name or spec.job_name or ""
+    args = [
+        "--job", '"$SLURM_JOB_ID"',
+        "--call-id", shlex.quote(spec.call_id or ""),
+        "--user", shlex.quote(spec.user or ""),
+        "--job-name", shlex.quote(name),
+        "--minutes", str(ir.minutes),
+        "--util-thr", f"{ir.util_thr:g}",
+        "--cpu-thr", f"{ir.cpu_thr_s:g}",
+        "--every", str(ir.check_every_s),
+        "--grace", str(ir.grace_s),
+        "--action", shlex.quote(ir.action),
+        "--log", shlex.quote(spec.log_path or ""),
+    ]
+    if spec.shared_path:
+        args += ["--shared", shlex.quote(spec.shared_path)]
+    # 경로는 상수라 따옴표만 두른다(`shlex.quote` 는 `$HOME` 확장까지 막아 버린다).
+    watchdog = f'"$HOME/{WATCHDOG_REL}"'
+    return (
+        f"# slurm-mcp idle-reclaim: {ir.minutes}분 유휴(GPU≤{ir.util_thr:g}% ∧ CPU 정지) "
+        f"→ {ir.action}. 끄려면 submit_job(idle_reclaim=False)\n"
+        f"setsid nohup {WATCHDOG_PYTHON} {watchdog} " + " ".join(args) + " 2>/dev/null &"
+    )
+
+
+def ensure_watchdog(home: str) -> Path | None:
+    """패키지 안의 `idle_watch.py` 를 `~/.slurm-mcp/bin/` 에 최신본으로 둔다. 경로 또는 None.
+
+    - **내용 해시로 비교**해 같으면 건드리지 않는다(매 제출마다 홈에 쓰지 않는다).
+    - 다르면 임시 파일 + `os.replace` 로 **원자적 교체** — 잡이 돌고 있는 중에 반쯤 쓰인
+      파일을 읽는 일이 없어야 한다(홈은 NFS 공유라 다른 노드가 동시에 읽고 있다).
+    - 실패하면 예외를 올리지 않고 None + 경고. 감시자 설치 실패가 **제출을 막으면 안 된다**
+      (호출측이 주입을 생략하고 그 사실을 payload 경고로 알린다).
+    """
+    src = Path(__file__).parent / "idle_watch.py"
+    dst = Path(home) / WATCHDOG_REL
+    try:
+        data = src.read_bytes()
+        want = hashlib.sha256(data).hexdigest()
+        if dst.is_file() and hashlib.sha256(dst.read_bytes()).hexdigest() == want:
+            return dst
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dst)
+        return dst
+    except OSError:
+        _log.warning("유휴 반납 감시자를 설치하지 못했습니다: %s → %s", src, dst, exc_info=True)
+        return None
 
 
 def render(spec: SubmitSpec, home: str) -> RenderResult:
@@ -273,7 +384,17 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
             sb.append(f"#SBATCH --mem={spec.mem}")
         script = "\n".join(sb) + "\n\n" + spec.command.rstrip() + "\n"
 
-    # blast-radius 스캔(스크립트 전체 대상)
+    # 유휴 반납 감시자 주입 — 디렉티브가 다 들어간 **최종 스크립트**에서 헤더 끝을 찾는다.
+    # (스크립트 모드는 shebang 바로 뒤에 디렉티브를 끼우므로, 여기서 다시 계산해야
+    #  사용자가 직접 적은 `#SBATCH` 가 명령 줄 뒤로 밀려 무시되는 일이 없다.)
+    if spec.idle_reclaim is not None:
+        lines = script.splitlines()
+        at = header_end_index(lines)
+        lines[at:at] = idle_block(spec, directives.get("job_name") or spec.job_name).splitlines()
+        script = "\n".join(lines) + "\n"
+        directives["idle_reclaim"] = f"{spec.idle_reclaim.action}:{spec.idle_reclaim.minutes}m"
+
+    # blast-radius 스캔(스크립트 전체 대상) — 주입한 감시자 줄도 이 스캔을 지난다.
     for pat, msg in _DESTRUCTIVE:
         if pat.search(script):
             violations.append(Violation("reject", f"파괴적 명령 패턴 감지: {msg}"))
@@ -298,4 +419,6 @@ def resource_summary(rr: RenderResult) -> dict:
         "time": d.get("time", "(unset)"),
         "output": d.get("output", "(unset)"),
         "chdir": d.get("chdir", "(unset)"),
+        # 감시자가 붙었는지를 dry_run 검토 화면에서 바로 보이게 한다("cancel:60m" 형태).
+        "idle_reclaim": d.get("idle_reclaim", "off"),
     }

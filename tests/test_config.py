@@ -180,3 +180,106 @@ def test_자동_발견_결과는_캐시된다(monkeypatch, tmp_path):
     first = config.get_policy(SINFO_ROWS)
     assert config.get_policy() is first               # nodes 없이 불러도 그대로
     config._CACHED = None
+
+
+# ── 유휴 반납 정책 (idle_reclaim) ─────────────────────────────────────────────
+# 남의 잡을 죽이는 기능이라 **사이트가 명시적으로 켜야** 하고, 값이 틀리면 조용히
+# 기본값으로 떨어지는 대신 크게 실패해야 한다("적었는데 아무 일도 안 일어난다" 방지).
+
+def test_idle_reclaim_defaults_to_disabled():
+    p = Policy.from_dict(SITE)                      # 블록이 아예 없는 정책
+    assert p.idle_reclaim == config.IdleReclaim()
+    assert p.idle_reclaim.enabled is False and p.idle_reclaim.action == "warn"
+
+
+def test_idle_reclaim_parsed():
+    p = Policy.from_dict({**SITE, "idle_reclaim": {
+        "enabled": True, "action": "cancel", "minutes": 30, "util_thr": 3,
+        "cpu_thr_s": 1.5, "check_every_s": 30, "grace_s": 60,
+        "exclude_job_name_prefixes": ["abx-", "bench-"]}})
+    ir = p.idle_reclaim
+    assert (ir.enabled, ir.action, ir.minutes) == (True, "cancel", 30)
+    assert (ir.util_thr, ir.cpu_thr_s) == (3.0, 1.5)
+    assert (ir.check_every_s, ir.grace_s) == (30, 60)
+    assert ir.exclude_job_name_prefixes == ("abx-", "bench-")
+
+
+def test_idle_reclaim_excludes_measurement_jobs():
+    """기본 제외는 `abx-` — 측정 실험 잡에 감시자가 붙으면 그 자체가 교란이다."""
+    ir = config.IdleReclaim()
+    assert ir.excludes("abx-seminar-1") is True
+    assert ir.excludes("train-resnet") is False
+    assert ir.excludes(None) is False and ir.excludes("") is False
+
+
+@pytest.mark.parametrize("bad", [
+    {"action": "kill"},                 # warn|cancel 이 아님
+    {"minutes": 0},                     # 1분 미만
+    {"minutes": "60"},                  # 문자열
+    {"check_every_s": 5},               # 하한(10초) 미만 — 감시자가 노드 부하가 된다
+    {"util_thr": -1},                   # 음수 임계
+    {"cpu_thr_s": -0.1},
+    {"grace_s": -5},
+    {"enabled": "yes"},                 # true/false 가 아님
+    {"exclude_job_name_prefixes": "abx-"},   # 배열이어야 한다
+])
+def test_broken_idle_reclaim_fails_loudly(bad):
+    """`IdleReclaim.from_dict` 자체는 크게 실패한다 — 값이 틀렸다는 걸 숨기지 않는다."""
+    with pytest.raises(ValueError) as e:
+        config.IdleReclaim.from_dict(bad)
+    assert "idle_reclaim" in str(e.value)     # 어느 키가 문제인지 메시지에 있다
+
+
+@pytest.mark.parametrize("bad", [{"action": "kill"}, {"minutes": 0}, {"enabled": "yes"}])
+def test_broken_idle_block_does_not_take_the_rest_of_the_policy_down(bad, caplog):
+    """🔴 폭발 반경은 블록 안에 가둔다.
+
+    예전엔 `Policy.from_dict` 가 ValueError 를 올려 `load_policy` 가 **파일을 통째로**
+    건너뛰었다 — idle_reclaim 오타 하나로 GPU 타입까지 사라져 2026-09-12 사고(모든 gpu=
+    이름이 거부됨)가 재발한다. 이제 감시자만 끄고 사유를 들고 간다.
+    """
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        p = Policy.from_dict({**SITE, "idle_reclaim": bad})
+    assert p.names == ["h100", "mi300"]              # GPU 타입은 정상 로드
+    assert p.idle_reclaim.enabled is False
+    assert p.idle_reclaim.error and "idle_reclaim" in p.idle_reclaim.error
+    assert any("idle_reclaim" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_broken_idle_block_still_loads_the_file(tmp_path, monkeypatch):
+    """파일을 건너뛰지 않는다 — 정책 파일의 나머지는 그대로 쓴다."""
+    home = tmp_path / "home.json"
+    home.write_text(json.dumps({**SITE, "idle_reclaim": {"action": "kill"}}), encoding="utf-8")
+    monkeypatch.delenv(config.POLICY_ENV, raising=False)
+    monkeypatch.setattr(config, "DEFAULT_POLICY_PATH", home)
+    monkeypatch.setattr(config, "SITE_POLICY_PATH", tmp_path / "없음.json")
+    pol = config.load_policy()
+    assert pol is not None and pol.names == ["h100", "mi300"]
+    assert pol.idle_reclaim.error is not None and pol.idle_reclaim.enabled is False
+
+
+def test_idle_policy_reads_file_when_process_cache_is_empty(tmp_path, monkeypatch):
+    """이스케이프 경로는 sinfo 를 안 읽는다 — 그래도 파일의 idle 설정은 살아야 한다."""
+    f = tmp_path / "policy.json"
+    f.write_text(json.dumps({**SITE, "idle_reclaim": {"enabled": True, "minutes": 15}}),
+                 encoding="utf-8")
+    monkeypatch.setenv(config.POLICY_ENV, str(f))
+    monkeypatch.setattr(config, "_CACHED", None)
+    ir = config.idle_policy()
+    assert ir.enabled is True and ir.minutes == 15
+
+
+def test_idle_policy_prefers_process_cache(monkeypatch):
+    monkeypatch.setattr(config, "_CACHED",
+                        Policy.from_dict({**SITE, "idle_reclaim": {"enabled": True}}))
+    assert config.idle_policy().enabled is True
+    monkeypatch.setattr(config, "_CACHED", Policy.from_dict(SITE))
+    assert config.idle_policy().enabled is False
+
+
+def test_idle_policy_without_any_policy_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv(config.POLICY_ENV, str(tmp_path / "없는파일.json"))
+    monkeypatch.setattr(config, "_CACHED", None)
+    assert config.idle_policy() == config.IdleReclaim()

@@ -16,9 +16,11 @@ Slurm QOS/job_submit/lua의 몫이며 이 서버는 인체공학+감사+footgun 
 """
 from __future__ import annotations
 
+import functools
 import getpass
 import glob
 import hashlib
+import json
 import os
 import re
 import time as _time   # submit_job 의 `time` 파라미터가 모듈을 가리므로 별칭
@@ -152,7 +154,168 @@ def _effective_job_name(rr: submit.RenderResult, spec: submit.SubmitSpec) -> str
         return None
 
 
+# ── 유휴 반납(idle reclaim) ───────────────────────────────────────────────────
+# 감시자는 **잡 안에서** 돌기 때문에 경고가 잡 로그와 판정 로그에만 남는다. 사용자가 그
+# 파일을 열지 않으면 「왜 잡이 사라졌지」로 끝나므로, 아직 안 보여준 이벤트를 다음 도구
+# 응답에 얹어 보낸다(마커로 중복 방지). 이 경로의 어떤 실패도 도구 응답을 깨지 않는다.
+
+NOTICE_MARKER = "idle_notices_seen"
+#: 한 응답에 실어 보낼 알림 최대 개수(최신 것부터). 마커를 처음 만드는 호출이 몇 달치
+#: 이벤트를 통째로 쏟아내지 않게 한다 — 전량은 `get_job_status` 의 `idle_events` 로 본다.
+NOTICE_MAX = 5
+_IDLE_EVENT_FIELDS = ("ts", "event", "idle_minutes", "action", "idle_reason")
+_NOTICE_FIELDS = ("ts", "event", "job_id", "job_name", "idle_minutes", "action", "idle_reason")
+
+
+def _idle_records() -> list[dict]:
+    """개인 판정 로그에서 `idle_*` 이벤트만. 실패하면 빈 리스트."""
+    out: list[dict] = []
+    try:
+        path = decisions.log_path()
+        if not path.is_file():
+            return []
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if '"idle_' not in line:      # 긴 로그를 전수 json 파싱하지 않기 위한 선별
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and str(rec.get("event", "")).startswith("idle_"):
+                    out.append(rec)
+    except Exception:  # noqa: BLE001 — 관측 데이터가 도구 응답을 깨면 안 된다
+        return []
+    return out
+
+
+def _idle_events(job_id: str) -> list:
+    """이 잡에 대한 감시자 이벤트(기록 순서 그대로). 파일이 없으면 []."""
+    try:
+        return [{k: r.get(k) for k in _IDLE_EVENT_FIELDS}
+                for r in _idle_records() if str(r.get("job_id")) == str(job_id)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _notices() -> list:
+    """아직 사용자에게 안 보여준 감시자 이벤트. 마커(`~/.slurm-mcp/idle_notices_seen`)로 중복 방지.
+
+    마커에는 **마지막으로 보여준 ts 문자열**만 넣는다. ts 는 UTC isoformat 고정폭이라
+    문자열 비교가 곧 시간 비교다(`decisions.log_decision` 과 같은 형식).
+    """
+    try:
+        marker = decisions.log_dir() / NOTICE_MARKER
+        try:
+            seen = marker.read_text(encoding="utf-8").strip()
+        except OSError:
+            seen = ""
+        fresh = [r for r in _idle_records() if str(r.get("ts", "")) > seen]
+        if not fresh:
+            return []
+        newest = max(str(r.get("ts", "")) for r in fresh)
+        try:
+            marker.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            marker.write_text(newest, encoding="utf-8")
+        except OSError:
+            pass      # 마커를 못 써도 알림은 준다(다음 호출에 또 보일 뿐이다)
+        return [{k: r.get(k) for k in _NOTICE_FIELDS} for r in fresh[-NOTICE_MAX:]]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _with_notices(payload):
+    try:
+        if isinstance(payload, dict):
+            fresh = _notices()
+            if fresh:
+                payload["notices"] = fresh
+    except Exception:  # noqa: BLE001
+        pass
+    return payload
+
+
+def _notify(fn):
+    """도구 응답에 미확인 감시자 알림을 얹는다(비어 있으면 키 자체를 넣지 않는다)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return _with_notices(fn(*args, **kwargs))
+    return wrapper
+
+
+def _with_idle_events(fn):
+    """`get_job_status` 전용 — 그 잡의 감시자 이벤트 + 미확인 알림을 함께 얹는다."""
+    @functools.wraps(fn)
+    def wrapper(job_id, *args, **kwargs):
+        res = fn(job_id, *args, **kwargs)
+        if isinstance(res, dict):
+            res["idle_events"] = _idle_events(str(job_id).strip())
+        return _with_notices(res)
+    return wrapper
+
+
+def _idle_job_name(job_name: str | None, script: str | None) -> str | None:
+    """감시 제외 판정에 쓸 잡 이름. script 모드는 스크립트가 적은 디렉티브가 유효값이다
+    (파라미터가 없다고 이름 없는 잡으로 보면 `abx-` 제외가 script 모드에서만 새 버린다)."""
+    if job_name:
+        return job_name
+    if script:
+        m = _JOBNAME_RE.search(script)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _idle_spec(call_id: str, job_name: str | None, requested, *, dry_run: bool):
+    """감시자를 넣을지 결정한다 → (SubmitSpec 추가 인자, 경고 목록).
+
+    requested: None=정책 기본 / False=이 잡만 끔 / True=명시 요청(정책이 꺼져 있으면 경고).
+    """
+    warnings: list[str] = []
+    pol = config.idle_policy()
+    if pol.error:
+        # 오타를 조용히 삼키지도, GPU 배치까지 깨지도 않는다 — 매 제출 응답에 사유가 보인다.
+        warnings.append(f"idle_reclaim 정책 블록이 잘못돼 적용하지 않음: {pol.error}")
+        return {}, warnings
+    if requested is False:
+        return {}, warnings
+    if not pol.enabled:
+        if requested is True:
+            warnings.append("사이트 정책에서 idle_reclaim 이 꺼져 있어 적용되지 않음"
+                            "(정책 파일의 idle_reclaim.enabled).")
+        return {}, warnings
+    if pol.excludes(job_name):
+        if requested is True:
+            warnings.append(f"잡 이름 '{job_name}' 이 정책의 감시 제외 접두사에 걸려 주입하지 않음.")
+        return {}, warnings
+    # dry_run 은 홈에 파일을 쓰지 않는다 — 검토가 부작용을 남기면 안 된다.
+    if not dry_run and submit.ensure_watchdog(HOME) is None:
+        warnings.append("유휴 반납 감시자를 홈에 설치하지 못해 이번 제출에는 넣지 않습니다"
+                        "(사유는 서버 로그).")
+        return {}, warnings
+    shared = decisions.shared_dir()
+    return {
+        "idle_reclaim": pol,
+        "call_id": call_id,
+        "user": USER,
+        # 킬 스위치(SLURM_MCP_DECISIONS=0)를 보지 않는다 — 「잡을 죽였다」는 기록은
+        # 관측이 아니라 감사 흔적이라 사용자 환경변수로 지워지면 안 된다.
+        "log_path": str(decisions.log_path()),
+        "shared_path": (str(shared / f"{decisions.safe_user(USER)}.jsonl") if shared else None),
+    }, warnings
+
+
+def _idle_payload(payload: dict, spec: submit.SubmitSpec) -> None:
+    ir = spec.idle_reclaim
+    payload["idle_reclaim"] = {
+        "enabled": ir is not None,
+        "action": ir.action if ir is not None else None,
+        "minutes": ir.minutes if ir is not None else None,
+    }
+
+
 @mcp.tool(annotations=READ, description="현재 대기·실행 중인 Slurm 잡 큐를 조회한다. user/partition으로 필터 가능.")
+@_notify
 def get_queue(user: str | None = None, partition: str | None = None, mine: bool = False) -> dict:
     args = ["-h", "-o", parse.SQUEUE_FMT]
     if mine:
@@ -209,6 +372,7 @@ def gpu_availability(scope: str = "all") -> dict:
 
 
 @mcp.tool(annotations=READ, description="job_id로 잡 상태를 조회한다. 실행/대기 중이면 squeue, 완료면 sacct 또는 scontrol로 폴백.")
+@_with_idle_events
 def get_job_status(job_id: str) -> dict:
     jid = str(job_id).strip()
     # 1) squeue (running/pending)
@@ -315,8 +479,11 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
                  "queue_if_full=True면 큐 대기로 제출한다. command로 간단히 감싸거나 script로 "
                  "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
                  "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
-                 "명시하면 배치 두뇌를 우회하는 고급 경로(gpus=0 CPU-only 허용)다."),
+                 "명시하면 배치 두뇌를 우회하는 고급 경로(gpus=0 CPU-only 허용)다. "
+                 "사이트가 유휴 반납을 켜 두면 잡 안에 감시자가 붙어 GPU·CPU 가 모두 오래 "
+                 "멈춘 잡을 경고/반납한다 — 이 잡만 빼려면 idle_reclaim=False."),
 )
+@_notify
 def submit_job(
     command: str | None = None,
     script: str | None = None,
@@ -332,6 +499,7 @@ def submit_job(
     failover_scope: str = "",
     queue_if_full: bool = False,
     partition: str | None = None,   # 고급: 지정 시 배치 두뇌 우회(v1 경로), gpus=0 허용
+    idle_reclaim: bool | None = None,  # None=정책 기본, False=이 잡만 끔, True=명시 요청
     dry_run: bool = False,
 ) -> dict:
     call_id = uuid.uuid4().hex[:12]   # 이 호출의 관측 이벤트를 묶는 키(decisions.jsonl)
@@ -339,12 +507,16 @@ def submit_job(
 
     # 1) 이스케이프 경로: partition 명시 → 배치 두뇌·occupancy·캐시 없이 v1 그대로.
     if partition is not None:
+        idle_kw, idle_warnings = _idle_spec(
+            call_id, _idle_job_name(job_name, script), idle_reclaim, dry_run=dry_run)
         spec = submit.SubmitSpec(
             command=command, script=script, partition=partition, gpus=gpus, time=time,
-            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output,
+            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **idle_kw,
         )
         rr = submit.render(spec, HOME)
         payload = _base_payload(rr, dry_run)
+        payload["warnings"] += idle_warnings
+        _idle_payload(payload, spec)
         jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
         _ev(t0, 
             "placement", call_id=call_id, user=USER, path="escape", requested_gpu=None,
@@ -437,14 +609,18 @@ def submit_job(
                         "availability_warnings": avail["warnings"]}
 
     # 7) 결정된 partition으로 렌더(blast-radius 검증은 v1 그대로 재사용).
+    idle_kw, idle_warnings = _idle_spec(
+        call_id, _idle_job_name(job_name, script), idle_reclaim, dry_run=dry_run)
     spec = submit.SubmitSpec(
         command=command, script=script, partition=plc["partition"], gpus=gpus, time=time,
-        mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output,
+        mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **idle_kw,
     )
     rr = submit.render(spec, HOME)
 
     # 8) payload 조립(v1 구조 + 배치 확장).
     payload = _base_payload(rr, dry_run)
+    payload["warnings"] += idle_warnings
+    _idle_payload(payload, spec)
     payload.update(
         requested_gpu=gpu, gpus=gpus, placement=plc,
         failed_over=plc["failed_over"], queued=plc["queued"],

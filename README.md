@@ -124,6 +124,53 @@ queueing, unless you pass `queue_if_full=true`. `dry_run=true` returns the rende
 without submitting; the follow-up call re-validates availability, so a job is never submitted
 against a stale view.
 
+## Idle reclaim (optional)
+
+A job that holds a GPU without using it is invisible to Slurm: the scheduler knows the
+resource was *allocated*, not whether anything runs on it. When a site turns this on,
+`submit_job` injects a watchdog (`idle_watch.py`, stdlib only) into the job script so the
+check happens **inside the job**, where its own cgroup is knowable.
+
+A sample counts as idle only when all three hold, for `minutes` in a row:
+
+1. every GPU the job's processes sit on reports `utilization.gpu` at or below `util_thr`
+   (no GPU process of its own also counts — that is a job squatting on a card);
+2. the job cgroup's `cpu.stat usage_usec` delta, **minus the watchdog's own CPU**, is at or
+   below `cpu_thr_s`;
+3. `ceil(minutes*60/check_every_s)` consecutive samples — any activity resets the counter.
+
+Samples it could not read (nvidia-smi failure, unreadable `cpu.stat`) neither count as idle
+nor reset the streak; five consecutive failures disable the watchdog and log why. Only PIDs
+in the job's own cgroup are counted, so a resident serving process belonging to someone else
+on the same node is never mistaken for the job's work.
+
+```json
+{"idle_reclaim": {"enabled": true, "action": "warn", "minutes": 60,
+                  "util_thr": 5, "cpu_thr_s": 2.0, "check_every_s": 60, "grace_s": 120,
+                  "exclude_job_name_prefixes": ["abx-"]}}
+```
+
+Off by default — it cancels other people's jobs, so a site opts in deliberately. A malformed
+block does not silently revert to defaults, and it does not take the rest of the policy down
+either: `idle_reclaim` alone is disabled and the reason is attached to every `submit_job`
+response under `warnings`, while GPU types and partitions load normally.
+
+Start with `action: "warn"` (one line on the job's stdout, one `idle_warn` event, watching
+continues); move to `"cancel"` once you trust it. Cancel records `idle_cancel` **before** it
+acts, then sends `SIGTERM` to the PIDs in the job cgroup's `user` subtree (skipping the batch
+shell `slurm_script` and the watchdog itself), waits `grace_s`, and finally runs
+`scancel <job>` (SIGKILL). It does not use `scancel --signal=TERM`: by default that signal
+never reaches the batch step — the shell and the training process under it (`man scancel`) —
+and `--full` would kill the watchdog before the grace period ends. The watchdog therefore
+ignores SIGTERM/SIGINT/SIGHUP — but only from the moment it starts reclaiming, never while it
+is merely watching (installing that at startup would hold every normally finishing job in
+COMPLETING for `KillWait`). Opt a single job out with `submit_job(..., idle_reclaim=false)`.
+
+Scope: jobs submitted through this server. Hand-rolled `sbatch` and SSH sessions are not
+touched — this is politeness added to the jobs this tool creates, not enforcement. The
+watchdog is launched with `/usr/bin/python3` (jobs inherit the submitter's environment, so a
+bare `python3` could resolve to a conda/venv interpreter); it needs nothing but the stdlib.
+
 ## Limits (read before you trust it)
 
 - **This is ergonomics, auditability and footgun prevention — not enforcement.** As long as
