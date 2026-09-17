@@ -25,7 +25,8 @@ control이 3.10.12). 의존성을 늘리지 않으려고 stdlib `json`으로 간
       "guards": [
         {"when_tag": "no-shared-data", "deny_paths": ["/data"],
          "message": "이 노드에는 /data가 마운트되지 않는다"}
-      ]
+      ],
+      "idle_reclaim": {"enabled": true, "action": "warn", "minutes": 60}
     }
 
 `failover` 순서 = `gpu_types` 배열 순서. `scopes`에 없는 이름으로 조회하면 빈 집합이라
@@ -56,6 +57,98 @@ SITE_POLICY_PATH = Path("/etc/slurm-mcp/policy.json")
 
 #: 모든 타입을 포함하는 예약 스코프 이름.
 SCOPE_ALL = "all"
+
+#: 감시자 표본 간격의 하한(초). 이보다 촘촘하면 감시자 자신이 노드 부하가 된다
+#: (표본 한 번에 nvidia-smi 2회 + cgroup 파일 읽기). 정책이 더 작은 값을 주면 거부한다.
+MIN_CHECK_EVERY_S = 10
+
+
+@dataclass(frozen=True)
+class IdleReclaim:
+    """MCP 경유 잡의 유휴 반납 정책(잡 안에서 도는 감시자 `idle_watch.py` 의 설정).
+
+    **왜 있는가.** GPU 를 잡아둔 채 아무것도 돌리지 않는 잡이 카드를 몇 시간씩 묶는다.
+    Slurm 은 「자원을 배정했다」는 알아도 「쓰고 있나」는 모른다. 감시자가 잡 안에서
+    ① 그 잡의 프로세스가 올라간 GPU 의 util ② 그 잡 cgroup 의 CPU 소비를 주기적으로 보고,
+    둘 다 `minutes` 분 연속으로 멈춰 있으면 경고하거나(`warn`) 반납한다(`cancel`).
+
+    기본값이 `enabled=False` 인 이유: 남의 잡을 죽이는 기능이라 **사이트가 명시적으로
+    켜야 한다.** 켤 때도 `warn` 으로 한동안 돌려 오탐이 없는지 보고 나서 `cancel` 로 올린다.
+
+    exclude_job_name_prefixes  이 접두사로 시작하는 잡은 감시하지 않는다. 기본값 `abx-` 는
+                               측정 실험 잡이다 — 감시자가 붙으면 그 자체가 교란이 된다.
+    """
+
+    enabled: bool = False
+    action: str = "warn"            # "warn" | "cancel"
+    minutes: int = 60               # 이만큼 연속 유휴여야 판정
+    util_thr: float = 5.0           # GPU util(%) 이 이하면 유휴로 본다
+    cpu_thr_s: float = 2.0          # 표본 구간의 CPU 소비(초)가 이하면 유휴로 본다
+    check_every_s: int = 60         # 표본 간격(초)
+    grace_s: int = 120              # TERM 뒤 scancel 까지의 유예(초)
+    exclude_job_name_prefixes: tuple[str, ...] = ("abx-",)
+    #: 정책 블록이 잘못됐을 때의 사유. 값이 있으면 **감시자를 넣지 않고** 호출측이
+    #: 이 문구를 모든 제출 응답의 warnings 에 실어 보낸다(조용히 삼키지 않기 위해).
+    error: str | None = None
+
+    def excludes(self, job_name: str | None) -> bool:
+        """이 잡 이름이 감시 제외 대상인가. 이름을 모르면(None) 제외하지 않는다."""
+        if not job_name:
+            return False
+        return any(job_name.startswith(p) for p in self.exclude_job_name_prefixes)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "IdleReclaim":
+        """정책 파일의 `idle_reclaim` 블록 → 설정. **잘못된 값은 ValueError 로 크게 실패한다.**
+
+        조용히 기본값으로 떨어뜨리지 않는 이유: 그러면 「정책 파일에 적었는데 아무 일도
+        일어나지 않는다」가 되고, 오타 하나를 찾겠다고 감시자·노드·cgroup 을 다 뒤지게 된다
+        (2026-09-12 빈 정책 캐시 사고와 같은 종류의 실패다). 호출측(`load_policy`)이
+        이 예외를 잡아 **사유와 함께** 경고를 남기고 다음 후보 파일로 넘어간다.
+        """
+        if not isinstance(data, dict):
+            raise ValueError(f"idle_reclaim 은 객체여야 합니다(받은 값: {type(data).__name__})")
+        action = data.get("action", "warn")
+        if action not in ("warn", "cancel"):
+            raise ValueError(
+                f"idle_reclaim.action 은 'warn' 또는 'cancel' 이어야 합니다(받은 값: {action!r})")
+        enabled = data.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"idle_reclaim.enabled 는 true/false 여야 합니다(받은 값: {enabled!r})")
+        raw_prefixes = data.get("exclude_job_name_prefixes", ("abx-",))
+        if isinstance(raw_prefixes, str) or not isinstance(raw_prefixes, (list, tuple)):
+            raise ValueError("idle_reclaim.exclude_job_name_prefixes 는 문자열 배열이어야 합니다")
+        return cls(
+            enabled=enabled,
+            action=action,
+            minutes=_int_field(data, "minutes", 60, minimum=1),
+            util_thr=_float_field(data, "util_thr", 5.0, minimum=0.0),
+            cpu_thr_s=_float_field(data, "cpu_thr_s", 2.0, minimum=0.0),
+            check_every_s=_int_field(data, "check_every_s", 60, minimum=MIN_CHECK_EVERY_S),
+            grace_s=_int_field(data, "grace_s", 120, minimum=0),
+            exclude_job_name_prefixes=tuple(str(p) for p in raw_prefixes),
+        )
+
+
+def _int_field(data: dict, key: str, default: int, *, minimum: int) -> int:
+    """정수 필드 하나. bool 을 정수로 받지 않는다(`True` 가 1분이 되면 아무도 못 찾는다)."""
+    val = data.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or val != int(val):
+        raise ValueError(f"idle_reclaim.{key} 는 정수여야 합니다(받은 값: {val!r})")
+    val = int(val)
+    if val < minimum:
+        raise ValueError(f"idle_reclaim.{key} 는 {minimum} 이상이어야 합니다(받은 값: {val})")
+    return val
+
+
+def _float_field(data: dict, key: str, default: float, *, minimum: float) -> float:
+    val = data.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"idle_reclaim.{key} 는 숫자여야 합니다(받은 값: {val!r})")
+    val = float(val)
+    if val < minimum:
+        raise ValueError(f"idle_reclaim.{key} 는 {minimum} 이상이어야 합니다(받은 값: {val})")
+    return val
 
 
 @dataclass(frozen=True)
@@ -95,6 +188,8 @@ class Policy:
     default_scope: str = SCOPE_ALL
     scopes: dict[str, frozenset[str]] = field(default_factory=dict)
     guards: tuple[Guard, ...] = ()
+    #: 유휴 반납. 블록이 없으면 기본값(비활성) — 자동 발견으로는 만들 수 없는 설정이다.
+    idle_reclaim: IdleReclaim = IdleReclaim()
 
     # ── 파생 조회 ─────────────────────────────────────────────────────────
     @property
@@ -152,12 +247,26 @@ class Policy:
             )
             for g in data.get("guards", [])
         )
+        idle = data.get("idle_reclaim")
+        if idle is None:
+            idle_reclaim = IdleReclaim()
+        else:
+            try:
+                idle_reclaim = IdleReclaim.from_dict(idle)
+            except ValueError as exc:
+                # 🔴 여기서 예외를 올리면 `load_policy` 가 **파일을 통째로 건너뛰어**
+                #    GPU 타입·파티션까지 사라진다 — 2026-09-12 빈 정책 사고와 같은 증상이
+                #    idle_reclaim 오타 하나로 재발한다. 폭발 반경을 블록 안에 가둔다:
+                #    감시자는 끄고, 사유는 들고 가서 매 제출 응답의 경고로 드러낸다.
+                _log.warning("idle_reclaim 정책 블록이 잘못돼 비활성으로 둡니다: %s", exc)
+                idle_reclaim = IdleReclaim(enabled=False, error=str(exc))
         return cls(
             gpu_types=types,
             any_partition=data.get("any_partition", "local"),
             default_scope=data.get("default_scope", SCOPE_ALL),
             scopes=scopes,
             guards=guards,
+            idle_reclaim=idle_reclaim,
         )
 
     @classmethod
@@ -210,8 +319,11 @@ def load_policy(path: str | os.PathLike | None = None) -> Policy | None:
         try:
             with candidate.open(encoding="utf-8") as f:
                 return Policy.from_dict(json.load(f))
-        except (OSError, ValueError, KeyError, TypeError):
-            _log.warning("정책 파일을 읽지 못해 건너뜀: %s", candidate, exc_info=True)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            # 사유를 메시지에 직접 싣는다 — exc_info 는 로깅 설정에 따라 안 찍히는데,
+            # 「정책을 적었는데 안 먹는다」의 원인은 거의 항상 이 한 줄에 있다.
+            _log.warning("정책 파일을 읽지 못해 건너뜀: %s (%s: %s)",
+                         candidate, type(exc).__name__, exc, exc_info=True)
     return None
 
 
@@ -239,3 +351,16 @@ def get_policy(nodes: list[dict] | None = None, *, refresh: bool = False) -> Pol
     if policy.gpu_types:
         _CACHED = policy
     return policy
+
+
+def idle_policy() -> IdleReclaim:
+    """유휴 반납 설정만 꺼낸다. 프로세스 캐시가 있으면 그것, 없으면 정책 **파일**에서.
+
+    🔴 `get_policy()` 를 쓰지 않는 이유: 그 함수는 파일이 없을 때 `sinfo` 결과로 정책을
+    **자동 발견**하는데, `submit_job` 의 이스케이프 경로(partition 명시)는 가용 현황을
+    아예 수집하지 않아 재료가 없다. 재료 없이 부르면 빈 정책이 나오고(캐시는 안 되지만)
+    사이트가 켜 둔 idle_reclaim 이 조용히 사라진다. idle_reclaim 은 자동 발견이 만들어낼
+    수 있는 값이 아니므로 **파일이 유일한 출처**다.
+    """
+    pol = _CACHED if _CACHED is not None else load_policy()
+    return pol.idle_reclaim if pol is not None else IdleReclaim()

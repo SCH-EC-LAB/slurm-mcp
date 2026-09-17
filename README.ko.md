@@ -72,6 +72,71 @@ agent가 응답하지 않거나 nvml이 실패하면 **안전을 택해 free=0**
 이후 `dry_run=False` 실제 제출 시 (다른 사용자 활동 등으로) 배치 결정이 달라졌으면
 제출을 막고 `{placement_changed: True, approved, current}`로 재승인을 유도한다.
 
+## 유휴 반납 (idle reclaim)
+
+**GPU 를 잡아둔 채 아무것도 돌리지 않는 잡**을 알아서 경고하거나 반납한다. Slurm 은
+「자원을 배정했다」는 알아도 「쓰고 있나」는 모르기 때문에, 제출 시 잡 스크립트에 감시자
+(`slurm_mcp/idle_watch.py`)를 한 줄 주입해 **잡 안에서** 보게 한다.
+
+**유휴의 정의 — 세 조건이 동시에 `minutes` 분 연속일 때만.**
+
+1. 그 잡의 프로세스가 올라간 GPU 의 `utilization.gpu` 가 전 표본에서 `util_thr`(기본 5%) 이하.
+   잡의 GPU 프로세스가 **아예 없으면** 이 조건은 참이다(카드를 잡아만 둔 경우).
+2. 잡 cgroup 의 `cpu.stat usage_usec` 델타가 `cpu_thr_s`(기본 2초/표본) 이하.
+   **감시자 자신의 CPU 소비는 빼고 센다**(안 빼면 감시자가 자기 발소리를 활동으로 읽는다).
+3. 표본 `ceil(minutes*60/check_every_s)` 개가 연속. 한 번이라도 활동이면 카운터는 0.
+
+값을 못 읽은 표본(nvidia-smi 실패 등)은 **유휴로 세지도, 연속을 지우지도 않는다** — 남의
+잡을 죽이는 기능이라 불확실은 늘 「살려둔다」 쪽으로 기운다. 연속 5회 실패하면 감시를 끄고
+`idle_watch_disabled` 를 남긴다. GPU 프로세스는 **잡 cgroup 소속 PID 만** 센다(같은 노드에
+상주하는 남의 서빙 프로세스를 내 잡의 활동으로 읽지 않기 위해).
+
+정책 파일(`/etc/slurm-mcp/policy.json` 또는 `~/.config/slurm-mcp/policy.json`):
+
+```json
+{
+  "idle_reclaim": {
+    "enabled": true,
+    "action": "warn",
+    "minutes": 60,
+    "util_thr": 5,
+    "cpu_thr_s": 2.0,
+    "check_every_s": 60,
+    "grace_s": 120,
+    "exclude_job_name_prefixes": ["abx-"]
+  }
+}
+```
+
+- **기본은 꺼져 있다.** 남의 잡을 죽이는 기능이라 사이트가 명시적으로 켜야 한다. 값이
+  잘못되면 조용히 기본값으로 떨어지지 않는다 — **`idle_reclaim` 만 비활성**으로 두고
+  사유를 모든 제출 응답의 `warnings` 에 실어 보낸다(GPU 타입·파티션 등 정책의 나머지는
+  정상 로드된다. 예전엔 파일을 통째로 건너뛰어 오타 하나로 모든 `gpu=` 이름이 거부됐다).
+- **`warn` → `cancel` 순서로 올린다.** `warn` 은 잡 stdout 에 경고 한 줄(재경고 없음)과
+  `idle_warn` 이벤트만 남기고 감시는 계속한다. 오탐이 없다는 걸 확인한 뒤 `cancel` 로 바꾼다.
+  `cancel` 은 `idle_cancel` 이벤트를 **먼저** 남기고(죽은 뒤에는 못 남긴다), 잡 cgroup 의
+  `user` 하위 PID(배치 셸 `slurm_script` 와 감시자 자신은 제외)에 `SIGTERM` → `grace_s`
+  대기 → `scancel <job>`(기본 SIGKILL) 순으로 반납한다.
+  `scancel --signal=TERM` 을 쓰지 않는 이유: 기본값으로는 **배치 스텝(셸과 그 자식 = 실제
+  학습 프로세스)에 신호가 가지 않고**(`man scancel`), `--full` 은 감시자까지 죽여 유예 뒤
+  `scancel` 을 못 부르게 만든다. 감시자는 그래서 **반납에 들어가는 순간부터** SIGTERM·
+  SIGINT·SIGHUP 을 무시한다(그 전에는 무시하지 않는다 — 시작 시점에 걸면 정상적으로 끝나는
+  잡까지 `KillWait` 만큼 COMPLETING 에 묶인다).
+- **이 잡만 빼려면** `submit_job(..., idle_reclaim=False)`. 정책이 꺼져 있는데
+  `idle_reclaim=True` 로 부르면 주입 없이 경고만 돌려준다.
+- `exclude_job_name_prefixes` 에 걸리는 잡은 감시하지 않는다(기본 `abx-` = 측정 실험 잡).
+
+**범위: MCP 로 제출한 잡만.** 손으로 친 `sbatch`·SSH 로 띄운 프로세스는 대상이 아니다 —
+이건 스케줄러 강제가 아니라 이 도구가 만든 잡에 얹는 예의다. 감시자는
+`~/.slurm-mcp/bin/idle_watch.py` 로 복사되며(홈이 NFS 공유라 노드에서 같은 경로로 보인다),
+내용 해시가 같으면 다시 쓰지 않는다. 잡이 끝나면 slurmstepd 가 감시자를 함께 정리한다.
+감시자는 **`/usr/bin/python3` 로 띄운다** — 잡은 제출자 환경을 상속하므로(`--export=ALL`)
+맨 `python3` 는 conda/venv 파이썬으로 잡힐 수 있다. stdlib 만 쓰므로 시스템 파이썬이면 충분하다.
+
+이벤트 3종(`idle_warn`·`idle_cancel`·`idle_watch_disabled`)은 판정 로그에 같은 스키마로
+쌓이고, `get_job_status` 는 그 잡의 것을 `idle_events` 로 돌려준다. 아직 못 본 이벤트는
+다음 도구 호출 응답에 `notices` 로 한 번 실려 온다(잡 로그를 안 열어도 반납 사실을 알게).
+
 ## 로컬 개발·테스트 (클러스터 불필요)
 
 ```bash

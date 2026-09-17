@@ -16,8 +16,19 @@
 v3.2(2026-09-06) 확장: `submit_job`의 배치 결정·거부·제출을 같은 파일에 이벤트로 남긴다
 (`log_event`). 한 호출의 이벤트는 `call_id`로 묶인다. 설계 `설계-MCP지표수집-v3.2` §4.
 
+v0.3(2026-09-17) 확장: 잡 안에서 도는 유휴 반납 감시자(`idle_watch.py`)가 **같은 스키마로**
+같은 파일에 append 한다. 감시자는 노드에서 패키지 없이 파일 하나로 돌기 때문에 이 모듈을
+import 하지 못하고 화이트리스트 사본을 들고 다닌다(어긋나면 테스트가 잡는다).
+
+- `idle_warn` — 세 조건이 `minutes` 분 연속 성립해 유휴로 판정. 잡 stdout 에도 경고 한 줄.
+- `idle_cancel` — 정책이 `cancel` 일 때, **scancel 을 부르기 전에** 남긴다(죽은 뒤에는 못 남긴다).
+- `idle_watch_disabled` — 감시를 포기했다. `idle_reason` 에 사유(`no_cgroup`·`nvidia_smi_failed`).
+
+공통 필드: `user`·`call_id`·`job_id`·`job_name`·`path="watchdog"`.
+
 env:
-- `SLURM_MCP_DECISIONS=0` — 기록 끄기(그 외 값/미설정은 켜짐).
+- `SLURM_MCP_DECISIONS=0` — 기록 끄기(그 외 값/미설정은 켜짐). 감시자는 이 스위치를 보지
+  않는다 — 잡을 죽였다는 기록은 관측이 아니라 **감사 흔적**이라 지울 수 없어야 한다.
 - `SLURM_MCP_DECISIONS_DIR` — 로그 디렉토리 재정의(기본 `~/.slurm-mcp`). 테스트용.
 """
 from __future__ import annotations
@@ -52,13 +63,23 @@ SHARED_FILE_MODE = 0o644                        # 수집자가 읽어야 한다
 #: 「무엇이 나가는가」를 목록으로 고정한다. 명령·스크립트 본문은 애초에 로그에 없고
 #: (해시만 남는다), 사용자가 친 경로가 섞일 수 있는 필드(`hit`·`rejections`·`message`)는
 #: 여기서 뺀다 — 대신 개수만 남겨 「거부가 있었다」는 사실은 셀 수 있게 한다.
+#: 유휴 반납(idle reclaim) 이벤트가 추가로 싣는 필드. 전부 숫자·열거값·GPU UUID 라
+#: 사용자가 친 경로·명령이 섞일 자리가 없다.
+#: 🔴 `reason` 을 쓰지 않고 `idle_reason` 으로 이름을 가른 이유: 기존 이벤트(placement·
+#: infeasible)의 `reason` 에는 사람이 읽는 문장이 들어가는데, 그 이름을 공유 화이트리스트에
+#: 올리면 **기존 이벤트의 문장까지 공유본으로 새어 나간다.** 이름이 같으면 필터가 못 가른다.
+IDLE_SHARED_FIELDS = (
+    "idle_minutes", "samples", "gpu_uuids", "util_last", "cpu_delta_s_last",
+    "fb_mib", "action", "idle_reason", "n_targets",
+)
+
 SHARED_FIELDS = (
     "ts", "event", "user", "call_id", "elapsed_ms", "path",
     "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
     "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
     "candidates", "seen_free", "excluded_nodes", "excluded_detail",
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
-)
+) + IDLE_SHARED_FIELDS
 
 # 한 줄에 남길 노드 필드. availability 노드 dict의 부분집합(전체를 그대로 쓰지 않는 건
 # 스키마를 계약으로 고정해 두려는 것 — 판정과 무관한 필드가 늘어도 로그는 안 흔들린다).
@@ -100,6 +121,16 @@ def shared_dir() -> Path | None:
         return None
     raw = os.environ.get(SHARED_ENV, "").strip() or _site_config().get("shared_decisions_dir") or ""
     return Path(str(raw)).expanduser() if raw else None
+
+
+def safe_user(who) -> str:
+    """공유본 파일명에 쓸 계정 이름. 경로 구분자·메타문자를 지워 traversal 을 막고,
+    앞의 점도 턴다(숨김 파일이 되면 수집 스크립트에서 빠진다).
+
+    `submit_job` 이 잡 안의 감시자에게 넘길 공유본 경로를 만들 때도 **같은 규칙**을 써야
+    한다 — 한 계정이 두 파일에 나눠 쓰면 수집이 한쪽을 놓친다.
+    """
+    return "".join(c for c in str(who) if c.isalnum() or c in "._-").lstrip(".") or "unknown"
 
 
 def shared_record(record: dict) -> dict:
@@ -159,9 +190,7 @@ def log_decision(event: str, payload: dict) -> None:
     try:
         d = shared_dir()
         if d is not None:
-            who = record.get("user") or getpass.getuser()
-            # 경로 구분자를 지워 traversal 을 막고, 앞의 점도 턴다(숨김 파일이 되면 수집에서 빠진다).
-            safe = "".join(c for c in str(who) if c.isalnum() or c in "._-").lstrip(".") or "unknown"
+            safe = safe_user(record.get("user") or getpass.getuser())
             shared_line = json.dumps(shared_record(record), ensure_ascii=False, default=str) + "\n"
             # 디렉토리는 사이트가 만든다(1777 등). 여기서 mode 를 강제하지 않는다 — 남의 것을 건드리지 않게.
             d.mkdir(parents=True, exist_ok=True)
