@@ -94,19 +94,29 @@ def _base_payload(rr: submit.RenderResult, dry_run: bool) -> dict:
 
 
 def _run_sbatch(payload: dict, rr: submit.RenderResult) -> dict:
-    """LIMITER 확인 → sbatch 제출 → payload에 결과 반영. note는 호출측 책임."""
+    """LIMITER 확인 → sbatch 제출 → payload에 결과 반영. note는 호출측 책임.
+
+    실패에는 항상 `error_kind` 를 붙인다 — 자유 문장 `error` 는 사람용이고 공유 로그에
+    나가지 않아서, 예전에는 사후에 「차단된 건가 sbatch 가 거부한 건가」를 시각으로
+    추정해야 했다(2026-09-23 스윕 차단 분석). 분류는 열거값이라 그대로 로그에 실린다.
+    """
+    payload.setdefault("warnings", []).extend(LIMITER.policy_warnings())
     try:
         LIMITER.check()
     except RateLimited as e:
         payload["error"] = str(e)
+        payload["error_kind"] = "rate_limited"
+        payload["retry_after_s"] = e.retry_after_s
         return payload
     try:
         r = run("sbatch", ["--parsable"], stdin=rr.script)
     except SlurmUnavailable as e:
         payload.update(_err(e))
+        payload["error_kind"] = "slurm_unavailable"
         return payload
     if not r.ok:
         payload["error"] = r.stderr.strip() or f"sbatch rc={r.rc}"
+        payload["error_kind"] = "sbatch_error"
         return payload
     job_id = r.stdout.strip().split(";")[0].strip()
     LIMITER.record(job_id)
@@ -542,7 +552,9 @@ def submit_job(
                                f"get_job_log('{jid}')로 로그 확인.")
         else:
             _ev(t0, "submit_failed", call_id=call_id, user=USER, path="escape",
-                                error=payload.get("error"), job_name=jn, dry_run=dry_run)
+                                error=payload.get("error"), error_kind=payload.get("error_kind"),
+                                retry_after_s=payload.get("retry_after_s"),
+                                job_name=jn, dry_run=dry_run)
         return payload
 
     # 2) 두뇌 경로는 GPU 잡 전용(조용한 보정 금지 — 명시 요청을 묵살하지 않음).
@@ -686,7 +698,9 @@ def submit_job(
                            f"get_job_log('{jid}')로 로그 확인.")
     else:
         _ev(t0, "submit_failed", call_id=call_id, user=USER, path="brain",
-                            error=payload.get("error"), job_name=jn, dry_run=dry_run)
+                            error=payload.get("error"), error_kind=payload.get("error_kind"),
+                            retry_after_s=payload.get("retry_after_s"),
+                            job_name=jn, dry_run=dry_run)
     return payload
 
 

@@ -62,11 +62,17 @@ def _isolate_process_policy(monkeypatch, tmp_path):
 
     `config.get_policy()`는 결과를 캐시하므로, 정책 파일이 있는 개발 머신에서
     테스트를 돌리면 결과가 달라질 수 있다. 환경을 비우고 캐시를 무효화한다.
+
+    🔴 **사이트 정책 경로도 같이 치운다.** 개인 경로만 치우면 배포 호스트에서 테스트를
+    돌릴 때 `/etc/slurm-mcp/policy.json`(사이트 실제 값)이 읽힌다 — 캐시를 우회해 파일을
+    직접 읽는 경로(`load_policy` 를 쓰는 `idle_policy`·폭주 차단기 한도)가 그 값을 보고
+    기대와 다른 결과를 낸다. 사이트 정책을 쓰는 테스트는 이 위에서 자기 경로로 덮어쓴다.
     """
     from slurm_mcp import config as cfg
 
     monkeypatch.delenv(cfg.POLICY_ENV, raising=False)
     monkeypatch.setattr(cfg, "DEFAULT_POLICY_PATH", tmp_path / "없음.json")
+    monkeypatch.setattr(cfg, "SITE_POLICY_PATH", tmp_path / "사이트없음.json")
     # 프로세스 정책 = 표본 사이트. 실제 운영에서도 "정책 파일이 로드된 상태"가
     # 기본이므로, 명시 주입 없는 호출(placement.decide 등)이 이 사이트를 본다.
     monkeypatch.setattr(cfg, "_CACHED", Policy.from_dict(SAMPLE_SITE))

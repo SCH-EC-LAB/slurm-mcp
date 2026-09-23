@@ -13,6 +13,10 @@ import json
 import pytest
 
 from slurm_mcp import config, decisions, server
+from slurm_mcp.limits import SessionLimiter
+from slurm_mcp.slurmcmd import CmdResult, SlurmUnavailable
+
+from conftest import SAMPLE_SITE
 
 COMMON = ("call_id", "user", "path", "job_name", "dry_run", "elapsed_ms")
 
@@ -244,3 +248,114 @@ def test_audit_helpers_never_raise_on_garbage():
                 {"gpu_types": {"a6000": None}}, {"nodes": "문자열"}):
         assert decisions.excluded_detail(bad) == [] or isinstance(decisions.excluded_detail(bad), list)
         assert isinstance(decisions.seen_free(bad), dict)
+
+
+# ── 제출 실패의 원인 분류(2026-09-23 추가) ─────────────────────────────────────
+# 실사고: 정상 스윕이 차단기에 걸려 잡 2건이 유실됐는데, 공유 로그에는 `submit_failed` 만
+# 남고 원인(차단 vs sbatch 오류)이 없어 사후 분석이 이벤트 시각 추정에 의존했다.
+# `error` 는 사람이 읽는 자유 문장이라 공유본에 못 싣는다 → 열거값 `error_kind` 를 싣는다.
+
+@pytest.fixture
+def shareddir(tmp_path, monkeypatch):
+    d = tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(d))
+    monkeypatch.delenv("SLURM_MCP_DECISIONS_SHARED", raising=False)
+    return d
+
+
+@pytest.fixture
+def real_sbatch(monkeypatch):
+    """`_run_sbatch` 를 그대로 두고 그 **안의** sbatch 실행만 가짜로 바꾼다."""
+    def set_result(result=None, raises=None):
+        def fake_run(binary, args, **kw):
+            if raises is not None:
+                raise raises
+            return result
+        monkeypatch.setattr(server, "run", fake_run)
+    return set_result
+
+
+def _shared_rows(shareddir):
+    p = shareddir / f"{decisions.safe_user(server.USER)}.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []
+
+
+def test_rate_limited_submit_reports_kind_and_retry_after(logdir, shareddir, cluster,
+                                                          real_sbatch, monkeypatch):
+    cluster(BOTH_FREE())
+    real_sbatch(CmdResult(0, "9999\n", ""))        # 여기까지 오면 안 된다(차단이 먼저)
+    lim = SessionLimiter(max_per_minute=1)
+    lim.record("earlier")                           # 창이 이미 찼다
+    monkeypatch.setattr(server, "LIMITER", lim)
+
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-13")
+    assert not r.get("submitted")
+    assert r["error_kind"] == "rate_limited"
+    assert 1 <= r["retry_after_s"] <= 60
+    assert "다시 시도" in r["error"]
+
+    ev = _events(logdir)
+    assert ev[-1]["event"] == "submit_failed" and ev[-1]["error_kind"] == "rate_limited"
+    assert ev[-1]["retry_after_s"] == r["retry_after_s"]
+
+    # 공유본(남의 계정이 읽는 파일)에는 분류·대기초만 남고 자유 문장은 안 나간다
+    shared = [row for row in _shared_rows(shareddir) if row["event"] == "submit_failed"]
+    assert shared and shared[-1]["error_kind"] == "rate_limited"
+    assert shared[-1]["retry_after_s"] == r["retry_after_s"]
+    assert "error" not in shared[-1]
+
+
+def test_sbatch_error_is_labelled(logdir, cluster, real_sbatch, monkeypatch):
+    cluster(BOTH_FREE())
+    monkeypatch.setattr(server, "LIMITER", SessionLimiter(max_per_minute=10))
+    real_sbatch(CmdResult(1, "", "sbatch: error: invalid partition"))
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-14")
+    assert r["error_kind"] == "sbatch_error" and "invalid partition" in r["error"]
+    assert _events(logdir)[-1]["error_kind"] == "sbatch_error"
+
+
+def test_slurm_unavailable_is_labelled(logdir, cluster, real_sbatch, monkeypatch):
+    cluster(BOTH_FREE())
+    monkeypatch.setattr(server, "LIMITER", SessionLimiter(max_per_minute=10))
+    real_sbatch(raises=SlurmUnavailable("sbatch 를 찾을 수 없음"))
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-15")
+    assert r["error_kind"] == "slurm_unavailable"
+    assert _events(logdir)[-1]["error_kind"] == "slurm_unavailable"
+
+
+def test_escape_path_also_labels_the_failure(logdir, policy, real_sbatch, monkeypatch):
+    """이스케이프 경로(partition 명시)도 같은 분류를 남긴다 — 경로마다 다르면 못 센다."""
+    monkeypatch.setattr(config, "_CACHED", policy)
+    monkeypatch.setattr(server, "LIMITER", SessionLimiter(max_per_minute=10))
+    real_sbatch(CmdResult(1, "", "sbatch: error: boom"))
+    r = server.submit_job(command="hostname", partition="a6000", gpus=1, job_name="abx-t-16")
+    assert r["error_kind"] == "sbatch_error"
+    ev = _events(logdir)[-1]
+    assert ev["event"] == "submit_failed" and ev["path"] == "escape"
+    assert ev["error_kind"] == "sbatch_error"
+
+
+def test_successful_submit_has_no_error_kind(logdir, cluster, real_sbatch, monkeypatch):
+    cluster(BOTH_FREE())
+    monkeypatch.setattr(server, "LIMITER", SessionLimiter(max_per_minute=10))
+    real_sbatch(CmdResult(0, "4243;a6000\n", ""))
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-17")
+    assert r.get("submitted") and r["job_id"] == "4243" and "error_kind" not in r
+    assert _events(logdir)[-1]["event"] == "submitted"
+
+
+def test_broken_limits_policy_shows_up_in_the_submit_response(logdir, cluster, real_sbatch,
+                                                              monkeypatch, tmp_path):
+    """정책 오류는 조용히 삼키지 않는다 — idle_reclaim 사유와 같은 자리(warnings)로 나간다."""
+    f = tmp_path / "policy.json"
+    f.write_text(json.dumps({**SAMPLE_SITE, "limits": {"max_submits_per_min": -3}}),
+                 encoding="utf-8")
+    monkeypatch.setenv(config.POLICY_ENV, str(f))
+    monkeypatch.delenv("SLURM_MCP_MAX_SUBMITS_PER_MIN", raising=False)
+    monkeypatch.setattr(server, "LIMITER", SessionLimiter())
+    cluster(BOTH_FREE())
+    real_sbatch(CmdResult(0, "4244\n", ""))
+
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-18")
+    assert r.get("submitted")                                   # 제출은 막지 않는다
+    assert any("limits" in w for w in r["warnings"]), r["warnings"]
