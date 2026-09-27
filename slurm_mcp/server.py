@@ -67,10 +67,13 @@ def _err(exc: Exception) -> dict:
 
 
 def _placement_key(command, script, gpu, gpus, time, mem, cpus, job_name,
-                   chdir, output, allow_failover, failover_scope, queue_if_full) -> str:
+                   chdir, output, allow_failover, failover_scope, queue_if_full,
+                   dependency=None, array=None, script_path=None, script_args=None) -> str:
     """두뇌 경로 파라미터의 안정 해시(dry_run·partition 제외 — 승인/제출이 같은 키를 가리켜야 함)."""
     raw = repr((command, script, gpu, gpus, time, mem, cpus, job_name,
-                chdir, output, allow_failover, failover_scope, queue_if_full))
+                chdir, output, allow_failover, failover_scope, queue_if_full,
+                dependency, array, script_path,
+                tuple(script_args) if script_args else None))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -162,6 +165,49 @@ def _effective_job_name(rr: submit.RenderResult, spec: submit.SubmitSpec) -> str
         return jn
     except Exception:  # noqa: BLE001
         return None
+
+
+def _resolve_extras(command, script, script_path, script_args, dependency, array):
+    """sbatch 확장 파라미터 검증 + script_path 읽기 → (script, 해석된 경로, 오류 payload 또는 None).
+
+    두 제출 경로(두뇌·이스케이프)가 같은 규칙을 쓰도록 맨 앞에서 한 번 부른다. script_path 는
+    여기서 내용으로 바뀌어 이후로는 `script=` 로 넘긴 것과 **완전히 같은 경로**를 탄다
+    (위험 가드·정책 가드·감시 제외 판정·TOCTOU 키가 모두 파일 내용을 본다).
+    """
+    # command+script 동시 지정은 예전부터 script 가 이겼다 — 그 동작은 그대로 두고,
+    # 새로 생긴 script_path 가 끼는 조합만 막는다(어느 쪽 내용이 나갈지 모호하다).
+    given = [n for n, v in (("command", command), ("script", script),
+                            ("script_path", script_path)) if v]
+    if script_path and len(given) > 1:
+        return None, None, {"error": f"{', '.join(given)} 는 함께 쓸 수 없습니다 — 하나만 넘기세요."}
+    if script_args is not None:
+        err = submit.validate_script_args(script_args)
+        if err:
+            return None, None, {"error": err}
+        if script_args and not (script or script_path):
+            return None, None, {"error": "script_args 는 script 또는 script_path 와만 쓸 수 있습니다"
+                                         "(command 는 인자를 명령 문자열에 직접 넣으세요)."}
+    if dependency is not None:
+        err = submit.validate_dependency(dependency)
+        if err:
+            return None, None, {"error": err}
+    if array is not None:
+        err = submit.validate_array(array)
+        if err:
+            return None, None, {"error": err}
+    resolved = None
+    if script_path:
+        try:
+            resolved, script = submit.read_script_file(script_path)
+        except ValueError as e:
+            return None, None, {"error": str(e)}
+    return script, resolved, None
+
+
+def _extras_fields(dependency, array, script_path, script_args) -> dict:
+    """placement/submitted 이벤트에 얹는 확장 필드(안 쓰면 None)."""
+    return {"dependency": dependency, "array": array, "script_path": script_path,
+            "n_script_args": len(script_args) if script_args else None}
 
 
 # ── 유휴 반납(idle reclaim) ───────────────────────────────────────────────────
@@ -490,6 +536,9 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
                  "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
                  "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
                  "명시하면 배치 두뇌를 우회하는 고급 경로(gpus=0 CPU-only 허용)다. "
+                 "dependency=(afterok:<jobid> 등)·array=(0-9%2 등)로 의존성·배열 잡을, "
+                 "script_path=로 기존 스크립트 파일을, script_args=로 그 스크립트의 위치 인자를 "
+                 "넘길 수 있다(script_args 는 script/script_path 전용). "
                  "사이트가 유휴 반납을 켜 두면 잡 안에 감시자가 붙어 GPU·CPU 가 모두 오래 "
                  "멈춘 잡을 경고/반납한다 — 이 잡만 빼려면 idle_reclaim=False."),
 )
@@ -505,6 +554,10 @@ def submit_job(
     job_name: str | None = None,
     chdir: str | None = None,
     output: str | None = None,
+    dependency: str | None = None,     # --dependency (afterok:123, singleton, ...)
+    array: str | None = None,          # --array (0-9, 1,3,5, 0-31%4, ...)
+    script_path: str | None = None,    # 기존 스크립트 파일(script 와 같은 취급)
+    script_args: list[str] | None = None,  # 스크립트 위치 인자(script/script_path 전용)
     allow_failover: bool = True,
     failover_scope: str = "",
     queue_if_full: bool = False,
@@ -515,13 +568,25 @@ def submit_job(
     call_id = uuid.uuid4().hex[:12]   # 이 호출의 관측 이벤트를 묶는 키(decisions.jsonl)
     t0 = _time.monotonic()             # 호출 오버헤드(M9) 실측 기준점
 
+    # 0) sbatch 확장 파라미터. 빈 문자열은 「안 씀」으로 본다(에이전트가 자주 "" 를 넘긴다).
+    dependency, array, script_path = dependency or None, array or None, script_path or None
+    script, script_path, bad = _resolve_extras(
+        command, script, script_path, script_args, dependency, array)
+    if bad is not None:
+        return bad
+    script_args = list(script_args) if script_args else None
+    extras = {"dependency": dependency, "array": array, "script_args": script_args,
+              "script_path": script_path}
+    ev_extras = _extras_fields(dependency, array, script_path, script_args)
+
     # 1) 이스케이프 경로: partition 명시 → 배치 두뇌·occupancy·캐시 없이 v1 그대로.
     if partition is not None:
         idle_kw, idle_warnings = _idle_spec(
             call_id, _idle_job_name(job_name, script), idle_reclaim, dry_run=dry_run)
         spec = submit.SubmitSpec(
             command=command, script=script, partition=partition, gpus=gpus, time=time,
-            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **idle_kw,
+            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **extras,
+            **idle_kw,
         )
         rr = submit.render(spec, HOME)
         payload = _base_payload(rr, dry_run)
@@ -532,7 +597,7 @@ def submit_job(
             "placement", call_id=call_id, user=USER, path="escape", requested_gpu=None,
             gpus=gpus, decision="escape", gpu_type=None, partition=partition, node_hint=None,
             failed_over=False, queued=False, excluded_nodes=[], reason="partition 명시 — 두뇌 우회",
-            job_name=jn, dry_run=dry_run, script_sha256=sha,
+            job_name=jn, dry_run=dry_run, script_sha256=sha, **ev_extras,
         )
         if rr.rejected:
             _ev(t0, "rejected", call_id=call_id, user=USER, path="escape",
@@ -547,7 +612,8 @@ def submit_job(
             jid = payload["job_id"]
             _ev(t0, "submitted", call_id=call_id, user=USER, path="escape",
                                 job_id=str(jid), job_name=jn, partition=partition,
-                                decision="escape", failed_over=False, script_sha256=sha, dry_run=dry_run)
+                                decision="escape", failed_over=False, script_sha256=sha, dry_run=dry_run,
+                                **ev_extras)
             payload["note"] = (f"제출됨(partition={partition}). get_job_status('{jid}')로 상태, "
                                f"get_job_log('{jid}')로 로그 확인.")
         else:
@@ -606,7 +672,8 @@ def submit_job(
     # 6) 정책 가드: 태그가 붙은 GPU 타입에 대해 특정 경로 참조를 막는다(예: 공유
     #    스토리지가 없는 원격 노드). 실행은 되는데 데이터를 못 읽는 늦은 실패를 배치에서 차단.
     for guard in pol.guards_for(plc["gpu_type"] or ""):
-        for val in (chdir, output, command, script):
+        # script_args 도 최종 스크립트에 들어가므로 같이 본다(`set -- ...` 줄).
+        for val in (chdir, output, command, script, " ".join(script_args or ())):
             if not val:
                 continue
             hit = next((p for p in guard.deny_paths if p in val), None)
@@ -625,7 +692,8 @@ def submit_job(
         call_id, _idle_job_name(job_name, script), idle_reclaim, dry_run=dry_run)
     spec = submit.SubmitSpec(
         command=command, script=script, partition=plc["partition"], gpus=gpus, time=time,
-        mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **idle_kw,
+        mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **extras,
+        **idle_kw,
     )
     rr = submit.render(spec, HOME)
 
@@ -651,6 +719,7 @@ def submit_job(
         failover_scope=failover_scope, allow_failover=allow_failover,
         candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
         seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
+        **ev_extras,
     )
     if rr.rejected:
         _ev(t0, "rejected", call_id=call_id, user=USER, path="brain",
@@ -660,7 +729,8 @@ def submit_job(
 
     # 9) TOCTOU 재승인 캐시.
     key = _placement_key(command, script, gpu, gpus, time, mem, cpus, job_name,
-                         chdir, output, allow_failover, failover_scope, queue_if_full)
+                         chdir, output, allow_failover, failover_scope, queue_if_full,
+                         dependency, array, script_path, script_args)
     current = (plc["decision"], plc["partition"])
     if dry_run:
         _cache_put(key, current)
@@ -689,7 +759,7 @@ def submit_job(
         _ev(t0, "submitted", call_id=call_id, user=USER, path="brain",
                             job_id=str(jid), job_name=jn, partition=plc["partition"],
                             decision=plc["decision"], failed_over=plc["failed_over"],
-                            script_sha256=sha, dry_run=dry_run)
+                            script_sha256=sha, dry_run=dry_run, **ev_extras)
         if plc["decision"] == "queue":
             summary = "전 후보 사용 중이라 큐 대기로 제출됨(PENDING) — 자리 나면 자동 실행."
         else:

@@ -22,12 +22,31 @@ SSH로 직접 들어가 점유하는 대신, **Slurm 경유(sbatch/squeue/scance
 | `gpu_availability(scope?)` | 읽기 | GPU 타입별/노드별 실제 free 현황(Slurm GresUsed × :7777 agent 교차확인). `scope="all"`(기본, 전체)·`"asan"`(l40 제외 아산 로컬만) |
 | `get_job_status(job_id)` | 읽기 | 상태(실행중=squeue, 완료=sacct/scontrol 폴백) |
 | `get_job_log(job_id, stream?, tail_lines?)` | 읽기 | 본인 잡 stdout/stderr 마지막 N줄(실패 진단) |
-| `submit_job(command\|script, gpu, gpus, …, allow_failover?, failover_scope?, queue_if_full?, partition?, dry_run?)` | 파괴적 | Slurm 제출(배치 두뇌). `dry_run=True`로 먼저 스크립트+배치 결정 검토 |
+| `submit_job(command\|script\|script_path, gpu, gpus, …, dependency?, array?, script_args?, allow_failover?, failover_scope?, queue_if_full?, partition?, dry_run?)` | 파괴적 | Slurm 제출(배치 두뇌). `dry_run=True`로 먼저 스크립트+배치 결정 검토 |
 | `cancel_job(job_id)` | 파괴적 | 본인 소유 잡 취소 |
 
 `submit_job` 인터페이스: `gpu`(a6000/pro6000/l40/any) + `gpus` + `allow_failover`(기본 True)
 + `failover_scope`(기본 `asan`) + `queue_if_full`(기본 False). `partition=`을 명시하면
 배치 두뇌를 **우회**하는 고급(v1) 경로다(이때만 `gpus=0` CPU-only 허용).
+
+원시 `sbatch` 없이 쓸 수 있는 확장 파라미터(두뇌·`partition=` 두 경로 모두 지원):
+
+- `dependency` → `#SBATCH --dependency=<값>`. `after`/`afterok`/`afternotok`/`afterany`/`aftercorr`/
+  `afterburstbuffer` 는 `:<jobid>`(배열 인덱스 `_N`, `after` 지연 `+분` 허용)가 하나 이상, `singleton` 은
+  id 없이. 항은 전부 `,`(모두 충족) 또는 전부 `?`(하나라도)로 잇는다 — 섞으면 거부.
+- `array` → `#SBATCH --array=<값>`(`0-9`, `1,3,5`, `0-99:2`, `0-31%4`). 태스크 수 상한 1000개
+  (`submit.MAX_ARRAY_TASKS`). 유휴 반납 감시자는 배열에서도 **자기 태스크만** 취소한다
+  (`scancel <배열잡>_<태스크>`).
+- `script_path` → 서버가 호출자 권한으로 파일을 읽어 `script=` 와 똑같이 다룬다(256 KiB·UTF-8 일반
+  파일만, `command`·`script` 와 함께 쓸 수 없음). `--chdir` 는 지금처럼 홈이 주입되므로 파일 기준
+  상대경로가 필요하면 스크립트에 `#SBATCH --chdir=` 를 적는다(경고로 알려 준다).
+- `script_args` → 스크립트 위치 인자(`$1`, `$@`). stdin 으로 제출하므로 헤더(마지막 유효 `#SBATCH`)
+  바로 뒤에 `set -- <인자…>` 한 줄로 들어간다. `script`/`script_path` 전용, 최대 64개·각 4096자,
+  NUL·줄바꿈 금지. 이 줄도 위험 패턴 검사를 그대로 거친다.
+
+스크립트에 `--dependency`/`--array`(`-d`/`-a`)가 이미 있고 파라미터 값이 다르면 거부, 같으면 한 번만
+적용한다. 판정 로그 `placement`·`submitted` 이벤트에 `dependency`·`array`·`script_path`·`n_script_args`
+가 남는다(공유 사본에는 나가지 않는다).
 
 submit/cancel은 `destructiveHint` + `requiresUserInteraction`(Claude Code에서 매 호출
 승인 유도). submit은 `--time` 미지정 시 기본값을 주입하고, 공유/시스템 경로 `rm -rf`

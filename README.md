@@ -126,6 +126,29 @@ queueing, unless you pass `queue_if_full=true`. `dry_run=true` returns the rende
 without submitting; the follow-up call re-validates availability, so a job is never submitted
 against a stale view.
 
+`submit_job` also covers the `sbatch` features people used to drop to the shell for (both the
+placement path and the `partition=` escape path accept them):
+
+- `dependency` → `#SBATCH --dependency=<value>`. `after`, `afterok`, `afternotok`, `afterany`,
+  `aftercorr` and `afterburstbuffer` need at least one `:<jobid>` (array index `_N` and `+minutes`
+  allowed); `singleton` takes none. Join terms with all `,` (all must hold) or all `?` (any);
+  mixing is rejected.
+- `array` → `#SBATCH --array=<value>` (`0-9`, `1,3,5`, `0-99:2`, `0-31%4`), at most 1000 tasks
+  (`submit.MAX_ARRAY_TASKS`). The idle-reclaim watchdog cancels only its own task
+  (`scancel <array>_<task>`), never the whole array.
+- `script_path` → the server reads the file as you (normal permissions apply) and treats it exactly
+  like `script=`. Regular UTF-8 files up to 256 KiB; cannot be combined with `command` or `script`.
+  `--chdir` is still injected as your home, so add `#SBATCH --chdir=` to the script if it relies on
+  paths relative to its own folder (a warning says so).
+- `script_args` → positional arguments (`$1`, `$@`). Because the script goes to `sbatch` on stdin,
+  they become one `set -- <args…>` line right after the last effective `#SBATCH` line. Only with
+  `script`/`script_path`; up to 64 args of 4096 chars, no NUL or newline. The line goes through the
+  same danger checks as the rest of the script.
+
+If the script already has `--dependency`/`--array` (`-d`/`-a`) and the parameter disagrees, the call
+is rejected; the same value is applied once. The `placement` and `submitted` decision-log events record
+`dependency`, `array`, `script_path` and `n_script_args` (not copied to the shared log).
+
 ## Idle reclaim (optional)
 
 A job that holds a GPU without using it is invisible to Slurm: the scheduler knows the

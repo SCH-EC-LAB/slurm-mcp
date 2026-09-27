@@ -48,6 +48,12 @@ class SubmitSpec:
     job_name: str | None = None
     chdir: str | None = None
     output: str | None = None
+    # ── sbatch 확장(원시 sbatch 로 새던 기능) ─────────────────────────────────
+    # 값 검증은 서버가 먼저 한다(`validate_*`). 렌더러는 스크립트 디렉티브와의 충돌만 본다.
+    dependency: str | None = None   # --dependency=<값>
+    array: str | None = None        # --array=<값>
+    script_args: list[str] | None = None   # 스크립트 위치 인자 → `set -- ...` 한 줄
+    script_path: str | None = None  # script 를 파일에서 읽었을 때의 해석된 경로(경고·기록용)
     # ── 유휴 반납(감시자 주입) ────────────────────────────────────────────────
     # 🔴 render 는 환경을 읽지 않는다. 아래 값은 **서버가 해석해서** 넘긴다
     #    (정책 로딩·계정·로그 경로는 서버의 관심사고, 렌더러는 순수하게 유지한다).
@@ -163,6 +169,135 @@ def _default_output(home: str, job_name: str) -> str:
     return os.path.join(home, f"slurm-{safe}-%j.out")
 
 
+# ── sbatch 확장 값 검증(의존성·배열·스크립트 파일·인자) ─────────────────────────
+# 전부 「잘못된 값이면 사유 문자열, 괜찮으면 None」 형태다 — 서버가 제출 전에 불러
+# 다른 검증 오류와 같은 `{"error": ...}` 로 돌려준다. 값이 디렉티브 한 줄에 그대로
+# 들어가므로 문자 집합을 좁게 잡는다(줄바꿈 하나로 임의 디렉티브를 끼울 수 있다).
+
+#: 배열 한 번에 만들 수 있는 태스크 수 상한. 폭주한 에이전트가 `0-99999` 한 줄로
+#: 큐를 채우는 것을 막는다(제출 한도는 호출 수만 세고 태스크 수는 모른다).
+MAX_ARRAY_TASKS = 1000
+
+#: script_path 로 읽을 파일 크기 상한. 잡 스크립트가 이보다 크면 데이터가 섞인 것이다.
+MAX_SCRIPT_BYTES = 256 * 1024
+
+MAX_SCRIPT_ARGS = 64
+MAX_SCRIPT_ARG_LEN = 4096
+
+_DEP_TYPES = ("after", "afterok", "afternotok", "afterany", "aftercorr", "afterburstbuffer")
+_DEP_CHARS = re.compile(r"^[A-Za-z0-9:_,?+]+$")
+#: jobid = 숫자, 선택적 `_<배열 인덱스>`, 선택적 `+<분>`(sbatch `after:jobid+time`).
+_DEP_TERM = re.compile(
+    rf"^(?:singleton|(?:{'|'.join(_DEP_TYPES)})(?::\d+(?:_\d+)?(?:\+\d+)?)+)$")
+_ARRAY_RE = re.compile(r"^\d+(-\d+)?(:\d+)?(,\d+(-\d+)?(:\d+)?)*(%\d+)?$")
+_ARRAY_PART = re.compile(r"^(\d+)(?:-(\d+))?(?::(\d+))?$")
+
+
+def validate_dependency(value: str) -> str | None:
+    """`--dependency` 값. 항은 전부 `,`(모두 충족) 또는 전부 `?`(하나라도) 로 잇는다 — 섞으면
+    sbatch 가 거부하므로 여기서 미리 막는다. `after*` 는 jobid 가 하나 이상, `singleton` 은 없다."""
+    if not isinstance(value, str) or not _DEP_CHARS.match(value):
+        return (f"dependency 값({value!r})에 허용되지 않은 문자가 있습니다 "
+                f"(영숫자와 : _ , ? + 만). 예: afterok:1234 또는 afterany:1234_2,singleton")
+    if "," in value and "?" in value:
+        return f"dependency 값({value!r})에 , 와 ? 를 섞을 수 없습니다(모두=, / 하나라도=?)."
+    for term in re.split(r"[,?]", value):
+        if not _DEP_TERM.match(term):
+            return (f"dependency 항 {term!r} 을 해석할 수 없습니다. "
+                    f"{'/'.join(_DEP_TYPES)} 는 :<jobid> 가 하나 이상 필요하고 "
+                    f"singleton 은 jobid 를 받지 않습니다.")
+    return None
+
+
+def array_task_count(value: str) -> int:
+    """`--array` 값이 만들 태스크 수. `%N`(동시 실행 상한)은 개수와 무관하다.
+    형식이 틀리면 ValueError — `validate_array` 가 정규식을 먼저 통과시킨 값만 넣는다."""
+    spec = value.split("%", 1)[0]
+    total = 0
+    for part in spec.split(","):
+        m = _ARRAY_PART.match(part)
+        if not m:
+            raise ValueError(part)
+        lo = int(m.group(1))
+        hi = int(m.group(2)) if m.group(2) is not None else lo
+        step = int(m.group(3)) if m.group(3) is not None else 1
+        if hi < lo:
+            raise ValueError(f"{part}: 끝({hi})이 시작({lo})보다 작습니다")
+        if step < 1:
+            raise ValueError(f"{part}: 간격은 1 이상이어야 합니다")
+        total += (hi - lo) // step + 1
+    return total
+
+
+def validate_array(value: str) -> str | None:
+    if not isinstance(value, str) or not _ARRAY_RE.match(value):
+        return (f"array 값({value!r})을 해석할 수 없습니다. 예: 0-9, 1,3,5, 0-99:2, 0-31%4")
+    try:
+        n = array_task_count(value)
+    except ValueError as e:
+        return f"array 값({value!r})이 잘못됐습니다: {e}"
+    if value.endswith("%0"):
+        return f"array 값({value!r})의 동시 실행 상한 %0 은 태스크를 하나도 돌리지 않습니다."
+    if n > MAX_ARRAY_TASKS:
+        return (f"array 태스크 수 {n}개가 상한 {MAX_ARRAY_TASKS}개를 넘습니다 — "
+                f"여러 번에 나눠 제출하세요.")
+    return None
+
+
+def validate_script_args(args) -> str | None:
+    if not isinstance(args, (list, tuple)):
+        return "script_args 는 문자열 리스트여야 합니다."
+    if len(args) > MAX_SCRIPT_ARGS:
+        return f"script_args 가 {len(args)}개입니다(상한 {MAX_SCRIPT_ARGS}개)."
+    for i, a in enumerate(args):
+        if not isinstance(a, str):
+            return f"script_args[{i}] 가 문자열이 아닙니다({type(a).__name__})."
+        if len(a) > MAX_SCRIPT_ARG_LEN:
+            return f"script_args[{i}] 가 {len(a)}자입니다(상한 {MAX_SCRIPT_ARG_LEN}자)."
+        if "\x00" in a or "\n" in a:
+            return f"script_args[{i}] 에 NUL 또는 줄바꿈이 있습니다 — 한 줄 인자만 넘길 수 있습니다."
+    return None
+
+
+def read_script_file(path: str) -> tuple[str, str]:
+    """script_path → (해석된 절대경로, 내용). 실패하면 사유를 담은 ValueError.
+
+    서버는 호출 사용자 신원으로 도므로 파일 권한은 평소대로 적용된다(남의 0600 파일은
+    못 읽는다). 크기는 읽기 전에 stat 으로, 읽은 뒤 실제 바이트로 한 번 더 본다
+    (그 사이에 파일이 자랄 수 있다).
+    """
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("script_path 가 비어 있습니다.")
+    real = os.path.realpath(os.path.expanduser(path))
+    if not os.path.exists(real):
+        raise ValueError(f"script_path 파일이 없습니다: {real}")
+    if not os.path.isfile(real):
+        raise ValueError(f"script_path 가 일반 파일이 아닙니다(디렉토리 등): {real}")
+    try:
+        size = os.stat(real).st_size
+        if size > MAX_SCRIPT_BYTES:
+            raise ValueError(f"script_path 파일이 {size}바이트입니다(상한 {MAX_SCRIPT_BYTES}바이트).")
+        with open(real, "rb") as fh:
+            data = fh.read(MAX_SCRIPT_BYTES + 1)
+    except OSError as e:
+        raise ValueError(f"script_path 를 읽지 못했습니다: {e}") from e
+    if len(data) > MAX_SCRIPT_BYTES:
+        raise ValueError(f"script_path 파일이 상한 {MAX_SCRIPT_BYTES}바이트를 넘습니다.")
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"script_path 파일이 UTF-8 이 아닙니다: {e}") from e
+    if not text.strip():
+        raise ValueError(f"script_path 파일이 비어 있습니다: {real}")
+    return real, text
+
+
+def args_line(args: list[str]) -> str:
+    """스크립트 위치 인자를 세우는 한 줄. 스크립트가 stdin 으로 sbatch 에 들어가므로
+    `sbatch script.sh a b` 처럼 인자 자리가 없다 — 대신 헤더 뒤에서 `$@` 를 세운다."""
+    return "set -- " + " ".join(shlex.quote(a) for a in args)
+
+
 # ── 유휴 반납 감시자 주입 ─────────────────────────────────────────────────────
 
 def header_end_index(lines: list[str]) -> int:
@@ -199,6 +334,10 @@ def idle_block(spec: SubmitSpec, job_name: str | None = None) -> str:
     name = job_name or spec.job_name or ""
     args = [
         "--job", '"$SLURM_JOB_ID"',
+        # 배열 태스크면 감시자가 `scancel <배열잡>_<태스크>` 로 **자기 태스크만** 취소한다
+        # (`idle_watch.WatchConfig.cancel_target`). 배열이 아니면 둘 다 빈 문자열이다.
+        "--array-job", '"${SLURM_ARRAY_JOB_ID:-}"',
+        "--array-task", '"${SLURM_ARRAY_TASK_ID:-}"',
         "--call-id", shlex.quote(spec.call_id or ""),
         "--user", shlex.quote(spec.user or ""),
         "--job-name", shlex.quote(name),
@@ -350,6 +489,35 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
         if not _has_directive(spec.script, "--nodes") and not _has_directive(spec.script, "-N"):
             inject.append("#SBATCH --nodes=1")
             directives["nodes"] = "1"
+        # --dependency / --array: 스크립트에 이미 있으면 같은 값은 한 번만, 다른 값은 거부.
+        # (partition·gres 처럼 「스크립트 우선」으로 두지 않는다 — 의존성·배열이 조용히 다른
+        #  값으로 나가면 잡이 엉뚱한 순서로 돌거나 태스크 수가 바뀐다. 둘 중 무엇이 맞는지
+        #  서버가 정할 수 없으니 호출자에게 되묻는다.)
+        for key, long_opt, short_opt, want in (
+                ("dependency", "--dependency", "-d", spec.dependency),
+                ("array", "--array", "-a", spec.array)):
+            # 짧은 형식은 붙여 쓸 수 있어(`-a0-3`) `_has_directive` 의 \b 로는 못 잡는다 — 값 정규식도 본다.
+            m = re.search(rf"^#SBATCH\s+(?:{re.escape(long_opt)}[=\s]+|{re.escape(short_opt)}[=\s]*)(\S+)",
+                          spec.script, re.MULTILINE)
+            if not m and not _has_directive(spec.script, long_opt) \
+                    and not _has_directive(spec.script, short_opt):
+                if want:
+                    inject.append(f"#SBATCH {long_opt}={want}")
+                    directives[key] = want
+                continue
+            have = m.group(1) if m else None
+            if have is not None:
+                directives[key] = have
+            if want and have != want:
+                violations.append(Violation(
+                    "reject", f"스크립트의 {long_opt}={have}와 {key}={want} 파라미터가 다릅니다 — "
+                              f"둘 중 하나만 남기세요(같은 값이면 한 번만 적용됩니다)."))
+        if spec.script_path and not _has_directive(spec.script, "--chdir") \
+                and not _has_directive(spec.script, "-D"):
+            warnings.append(
+                f"script_path({spec.script_path})의 상대경로는 파일 위치가 아니라 주입된 "
+                f"--chdir={home} 기준으로 풀립니다. 파일 폴더에서 돌리려면 스크립트에 "
+                f"#SBATCH --chdir=<경로> 를 적으세요.")
         # shebang 다음 줄에 삽입
         body = "\n".join(lines[1:])
         script = lines[0] + "\n" + "\n".join(inject) + ("\n" if inject else "") + body + "\n"
@@ -382,7 +550,28 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
             sb.append(f"#SBATCH --cpus-per-task={int(spec.cpus)}")
         if spec.mem:
             sb.append(f"#SBATCH --mem={spec.mem}")
+        if spec.dependency:
+            sb.append(f"#SBATCH --dependency={spec.dependency}")
+            directives["dependency"] = spec.dependency
+        if spec.array:
+            sb.append(f"#SBATCH --array={spec.array}")
+            directives["array"] = spec.array
         script = "\n".join(sb) + "\n\n" + spec.command.rstrip() + "\n"
+
+    # 스크립트 위치 인자 — 헤더(마지막으로 **유효한** `#SBATCH`) 바로 뒤에 `set --` 한 줄.
+    # 🔴 헤더 앞이나 중간에 두면 그 아래 `#SBATCH` 가 전부 무시된다(`header_end_index` 참고).
+    # 감시자 줄보다 먼저 넣는다 — 감시자는 아래에서 다시 헤더 끝(= 이 줄 앞)에 들어간다.
+    if spec.script_args:
+        lines = script.splitlines()
+        at = header_end_index(lines)
+        lines.insert(at, args_line(spec.script_args))
+        script = "\n".join(lines) + "\n"
+        directives["script_args"] = str(len(spec.script_args))
+        dead = [ln for ln in lines[at + 1:] if re.match(r"^#SBATCH\b", ln)]
+        if dead:
+            warnings.append(
+                f"첫 명령 뒤에 있는 #SBATCH {len(dead)}줄은 sbatch 가 읽지 않습니다"
+                f"(예: {dead[0].strip()}) — 헤더로 올리세요.")
 
     # 유휴 반납 감시자 주입 — 디렉티브가 다 들어간 **최종 스크립트**에서 헤더 끝을 찾는다.
     # (스크립트 모드는 shebang 바로 뒤에 디렉티브를 끼우므로, 여기서 다시 계산해야
@@ -421,4 +610,6 @@ def resource_summary(rr: RenderResult) -> dict:
         "chdir": d.get("chdir", "(unset)"),
         # 감시자가 붙었는지를 dry_run 검토 화면에서 바로 보이게 한다("cancel:60m" 형태).
         "idle_reclaim": d.get("idle_reclaim", "off"),
+        "dependency": d.get("dependency", "none"),
+        "array": d.get("array", "none"),
     }

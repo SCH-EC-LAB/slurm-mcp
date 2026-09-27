@@ -113,6 +113,21 @@ class WatchConfig:
     log: str
     shared: str | None = None
     dry_run: bool = False
+    array_job: str = ""      # SLURM_ARRAY_JOB_ID(배열 잡이 아니면 빈 문자열)
+    array_task: str = ""     # SLURM_ARRAY_TASK_ID
+
+    def cancel_target(self) -> str:
+        """`scancel` 에 넘길 id. 배열 태스크면 `<배열잡>_<태스크>`, 아니면 `job`.
+
+        🔴 배열에서 `SLURM_JOB_ID` 는 태스크마다 다르지만, 태스크 하나는 **배열 원래 레코드의
+        id(= SLURM_ARRAY_JOB_ID)를 그대로 물려받는다.** 그 태스크에서 `scancel $SLURM_JOB_ID`
+        를 부르면 `scancel <배열잡>` 이 되어 **배열 전체**가 취소된다(Slurm job_array 문서:
+        배열 잡 id 만 주면 모든 태스크가 대상). 그래서 배열이면 태스크를 명시한다.
+        cgroup 판정(`job_<숫자>`)은 여전히 태스크 고유 `job` 으로 한다.
+        """
+        if self.array_job and self.array_task:
+            return f"{self.array_job}_{self.array_task}"
+        return self.job
 
 
 def parse_args(argv=None) -> WatchConfig:
@@ -132,6 +147,8 @@ def parse_args(argv=None) -> WatchConfig:
     ap.add_argument("--action", choices=("warn", "cancel"), default="warn")
     ap.add_argument("--log", required=True, help="개인 판정 로그 경로(절대경로)")
     ap.add_argument("--shared", default=None, help="공유 사본 경로(<공유디렉토리>/<계정>.jsonl)")
+    ap.add_argument("--array-job", default="", help="SLURM_ARRAY_JOB_ID(배열 잡일 때만)")
+    ap.add_argument("--array-task", default="", help="SLURM_ARRAY_TASK_ID(배열 잡일 때만)")
     ap.add_argument("--dry-run", action="store_true",
                     help="판정·기록은 하되 scancel 은 부르지 않는다(리허설)")
     a = ap.parse_args(argv)
@@ -140,6 +157,7 @@ def parse_args(argv=None) -> WatchConfig:
         minutes=max(1, a.minutes), util_thr=a.util_thr, cpu_thr_s=a.cpu_thr,
         every=max(1, a.every), grace=max(0, a.grace), action=a.action,
         log=a.log, shared=a.shared, dry_run=bool(a.dry_run),
+        array_job=str(a.array_job or "").strip(), array_task=str(a.array_task or "").strip(),
     )
 
 
@@ -543,6 +561,9 @@ def _ignore_job_signals(setsignal, err) -> None:
 def _cancel(cfg: WatchConfig, targets, *, run, sleep, kill, setsignal, err) -> None:
     """사용자 프로세스에 TERM → `grace_s` 대기 → `scancel <job>`(기본 SIGKILL).
 
+    배열 태스크면 `<job>` 은 `<배열잡>_<태스크>` 다(`WatchConfig.cancel_target`) — 배열
+    전체가 아니라 **이 태스크만** 취소한다.
+
     🔴 `scancel --signal=TERM <job>` 을 쓰지 않는다. `man scancel` 실측: "By default,
     signals other than SIGKILL are not sent to the batch step (the shell script)" —
     배치 셸과 그 자식(= 실제 학습 프로세스)에는 **아무 신호도 가지 않아** 유예가 무의미해진다.
@@ -574,7 +595,7 @@ def _cancel(cfg: WatchConfig, targets, *, run, sleep, kill, setsignal, err) -> N
           % (sent, gone, denied), file=err)
     sleep(cfg.grace)
     try:
-        run(["scancel", cfg.job], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        run(["scancel", cfg.cancel_target()], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=SMI_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 — 취소 실패도 감시자를 죽이지 않는다
         print("[slurm-mcp] idle_watch: scancel 실패: %r" % (exc,), file=err)

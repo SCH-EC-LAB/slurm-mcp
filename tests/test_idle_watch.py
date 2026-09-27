@@ -585,3 +585,34 @@ def test_dry_run_cancel_sends_nothing(tmp_path, capsys):
                kill=lambda p, s: calls.append("kill"),
                setsignal=lambda sig, handler: calls.append("sigign"), err=None)
     assert calls == [] and "dry-run" in capsys.readouterr().err
+
+
+# ── 배열 잡: 자기 태스크만 취소 ──────────────────────────────────────────────
+
+def test_cancel_target_is_task_scoped_for_arrays(tmp_path):
+    """🔴 배열 태스크 하나는 SLURM_JOB_ID 가 배열 잡 id 와 같다 — `scancel <그 id>` 는 배열 전체다."""
+    plain = iw.parse_args(_argv(tmp_path))
+    assert plain.cancel_target() == "1409"
+    blank = iw.parse_args(_argv(tmp_path) + ["--array-job", "", "--array-task", ""])
+    assert blank.cancel_target() == "1409"                     # 배열 아님 = 빈 문자열
+    task = iw.parse_args(_argv(tmp_path) + ["--array-job", "1409", "--array-task", "3"])
+    assert task.cancel_target() == "1409_3"
+
+
+def test_main_cancel_array_task_scancels_only_that_task(tmp_path):
+    proc = tmp_path / "self_cgroup"
+    proc.write_text(A6000_CGROUP, encoding="utf-8")
+    scancels = []
+
+    def run(argv, **kw):
+        if argv[0] == iw.NVIDIA_SMI:
+            return _Proc("")
+        scancels.append(list(argv))
+        return _Proc()
+
+    iw.main(_argv(tmp_path, **{"--action": "cancel"}) + ["--array-job", "1409", "--array-task", "3"],
+            run=run, sleep=lambda s: None, now=lambda: 0.0, cpu_self=lambda: 0.0,
+            kill=lambda pid, sig: None, setsignal=lambda sig, h: None,
+            proc_cgroup_path=str(proc), cgroup_root=str(_cgroup_tree(tmp_path)),
+            proc_root=str(tmp_path / "proc"), max_samples=3)
+    assert scancels == [["scancel", "1409_3"]]
