@@ -283,3 +283,56 @@ def test_idle_policy_without_any_policy_is_disabled(tmp_path, monkeypatch):
     monkeypatch.setenv(config.POLICY_ENV, str(tmp_path / "없는파일.json"))
     monkeypatch.setattr(config, "_CACHED", None)
     assert config.idle_policy() == config.IdleReclaim()
+
+
+# ── 제출 한도 (limits) ────────────────────────────────────────────────────────
+# 적정 한도는 사이트의 사용 패턴이 정한다. 코드에 박아두면 계정마다 환경변수를 심는
+# 수밖에 없고(아무도 안 심는다), 정상 스윕을 돌리던 사람이 60초 안에 막힌다(2026-09-23 실사고).
+
+def test_limits_defaults_when_block_absent():
+    p = Policy.from_dict(SITE)                      # 블록이 아예 없는 정책
+    assert p.limits == config.Limits()
+    assert p.limits.max_submits_per_min == config.DEFAULT_MAX_SUBMITS_PER_MIN == 12
+    assert p.limits.configured is False and p.limits.error is None
+
+
+def test_limits_parsed():
+    p = Policy.from_dict({**SITE, "limits": {"max_submits_per_min": 20}})
+    assert p.limits.max_submits_per_min == 20 and p.limits.configured is True
+
+
+def test_limits_zero_is_a_valid_full_block():
+    """정책으로도 전면 차단을 걸 수 있어야 한다(0 = 제출 금지). 하한은 0."""
+    p = Policy.from_dict({**SITE, "limits": {"max_submits_per_min": 0}})
+    assert p.limits.max_submits_per_min == 0 and p.limits.configured is True
+
+
+@pytest.mark.parametrize("bad", [
+    {"max_submits_per_min": -1},        # 음수
+    {"max_submits_per_min": "12"},      # 문자열
+    {"max_submits_per_min": True},      # bool 은 정수로 받지 않는다
+    {"max_submits_per_min": 1.5},       # 정수가 아님
+])
+def test_broken_limits_fails_loudly(bad):
+    with pytest.raises(ValueError) as e:
+        config.Limits.from_dict(bad)
+    assert "limits.max_submits_per_min" in str(e.value)     # 어느 키가 문제인지 메시지에 있다
+
+
+def test_limits_block_must_be_an_object():
+    with pytest.raises(ValueError) as e:
+        config.Limits.from_dict([12])
+    assert "limits" in str(e.value)
+
+
+def test_broken_limits_block_does_not_take_the_rest_of_the_policy_down(caplog):
+    """idle_reclaim 과 같은 처리 — 폭발 반경을 블록 안에 가둔다."""
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        p = Policy.from_dict({**SITE, "limits": {"max_submits_per_min": -1}})
+    assert p.names == ["h100", "mi300"]                      # GPU 타입은 정상 로드
+    assert p.limits.max_submits_per_min == config.DEFAULT_MAX_SUBMITS_PER_MIN
+    assert p.limits.error and "limits.max_submits_per_min" in p.limits.error
+    assert p.limits.configured is False                      # 기본값으로 동작 중임을 출처가 말해준다
+    assert any("limits" in r.getMessage() for r in caplog.records), caplog.text

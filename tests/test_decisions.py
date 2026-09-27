@@ -310,3 +310,27 @@ def test_conftest_isolates_shared_copy_too(tmp_path):
     # 실제로 써 보고 사이트 경로가 아닌 곳에 떨어지는지 확인
     decisions.log_decision("placement", {"user": "tester", "job_name": "isolation-check"})
     assert (Path(shared) / "tester.jsonl").exists()
+
+
+def test_shared_copy_keeps_the_failure_kind_but_not_the_message(tmp_path, monkeypatch):
+    """실패 **원인**은 공유하되 자유 문장은 계속 막는다.
+
+    `error` 에는 sbatch 가 뱉은 경로·스크립트 이름이 그대로 들어온다(남이 읽으면 안 된다).
+    반면 `error_kind` 는 열거값, `retry_after_s` 는 정수라 샐 것이 없다 — 그래서 남의
+    계정에서도 「차단이었나 sbatch 오류였나」를 셀 수 있다(2026-09-23 스윕 차단 분석).
+    """
+    shared = tmp_path / "shared"
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_DIR", str(tmp_path / "priv"))
+    monkeypatch.setenv("SLURM_MCP_DECISIONS_SHARED_DIR", str(shared))
+    decisions.log_decision("submit_failed", {
+        "user": "tester", "job_name": "j", "error_kind": "sbatch_error", "retry_after_s": None,
+        "error": "sbatch: error: /home/me/secret-project/run.sh 없음"})
+    decisions.log_decision("submit_failed", {
+        "user": "tester", "job_name": "j2", "error_kind": "rate_limited", "retry_after_s": 14,
+        "error": "이 세션에서 최근 1분 제출이 12건 한도에 도달했습니다. 14초 뒤 다시 시도하세요."})
+
+    rows = _shared_rows(shared)
+    assert [r["error_kind"] for r in rows] == ["sbatch_error", "rate_limited"]
+    assert rows[1]["retry_after_s"] == 14
+    blob = json.dumps(rows, ensure_ascii=False)
+    assert "error" not in rows[0] and "/home/me/secret-project" not in blob

@@ -26,7 +26,8 @@ control이 3.10.12). 의존성을 늘리지 않으려고 stdlib `json`으로 간
         {"when_tag": "no-shared-data", "deny_paths": ["/data"],
          "message": "이 노드에는 /data가 마운트되지 않는다"}
       ],
-      "idle_reclaim": {"enabled": true, "action": "warn", "minutes": 60}
+      "idle_reclaim": {"enabled": true, "action": "warn", "minutes": 60},
+      "limits": {"max_submits_per_min": 12}
     }
 
 `failover` 순서 = `gpu_types` 배열 순서. `scopes`에 없는 이름으로 조회하면 빈 집합이라
@@ -58,9 +59,51 @@ SITE_POLICY_PATH = Path("/etc/slurm-mcp/policy.json")
 #: 모든 타입을 포함하는 예약 스코프 이름.
 SCOPE_ALL = "all"
 
+#: 세션 폭주 차단기의 코드 기본값(성공 제출/분). `limits.SessionLimiter` 가 쓴다.
+#:
+#: 6 → 12 로 올린 근거(2026-09-23 판정 로그 실측): 사용자별 「정상 사용의 60초 최대 성공
+#: 제출 수」는 7·6·5·4 였다(도구 저자 본인만 16 — 그런 사용 패턴이면 사이트가 정책으로
+#: 올리라는 뜻이고, 그래서 한도를 정책 값으로 뺐다). 6 은 그 최대(7)보다 낮아, 스윕을 정상
+#: 속도로 내던 사용자가 60초 안에 8건을 내다 7·8번째를 잃었다(실사고). 12 는 관측된 정상
+#: 최대의 약 2배이면서, 폭주 사고(스크립트가 5초에 895건 시도)는 여전히 12건 뒤부터 막는다.
+#: 창이 60초이므로 폭주가 통과시킬 수 있는 총량은 분당 12건이 상한이다.
+DEFAULT_MAX_SUBMITS_PER_MIN = 12
+
 #: 감시자 표본 간격의 하한(초). 이보다 촘촘하면 감시자 자신이 노드 부하가 된다
 #: (표본 한 번에 nvidia-smi 2회 + cgroup 파일 읽기). 정책이 더 작은 값을 주면 거부한다.
 MIN_CHECK_EVERY_S = 10
+
+
+@dataclass(frozen=True)
+class Limits:
+    """세션 폭주 차단기 한도(`limits.SessionLimiter` 의 설정).
+
+    **왜 정책에 있나.** 적정 한도는 사이트의 사용 패턴이 정한다 — 스윕을 자주 도는 랩과
+    큰 잡을 드물게 내는 랩이 같을 수 없다. 코드에 박아두면 사이트는 계정마다 환경변수를
+    심는 수밖에 없고(그러면 아무도 안 심는다), 한 명이 정상 작업 중에 막힌다.
+
+    max_submits_per_min  60초 창 안의 **성공 제출** 상한. `0` 은 전면 차단이다.
+    configured           정책 파일에 블록이 있었는가. 값이 기본값과 같아도 「사이트가 적었다」는
+                         사실은 남겨야 한도의 출처(policy/default)를 정직하게 보고할 수 있다.
+    error                블록이 잘못됐을 때의 사유(`IdleReclaim.error` 와 같은 패턴). 값이
+                         있으면 **기본값으로 동작**하고, 정책의 나머지는 정상 로드된다.
+    """
+
+    max_submits_per_min: int = DEFAULT_MAX_SUBMITS_PER_MIN
+    configured: bool = False
+    error: str | None = None
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Limits":
+        """정책 파일의 `limits` 블록 → 설정. 잘못된 값은 ValueError(호출측이 사유를 들고 간다)."""
+        if not isinstance(data, dict):
+            raise ValueError(f"limits 는 객체여야 합니다(받은 값: {type(data).__name__})")
+        return cls(
+            max_submits_per_min=_int_field(
+                data, "max_submits_per_min", DEFAULT_MAX_SUBMITS_PER_MIN,
+                minimum=0, block="limits"),
+            configured=True,
+        )
 
 
 @dataclass(frozen=True)
@@ -130,14 +173,19 @@ class IdleReclaim:
         )
 
 
-def _int_field(data: dict, key: str, default: int, *, minimum: int) -> int:
-    """정수 필드 하나. bool 을 정수로 받지 않는다(`True` 가 1분이 되면 아무도 못 찾는다)."""
+def _int_field(data: dict, key: str, default: int, *, minimum: int,
+               block: str = "idle_reclaim") -> int:
+    """정수 필드 하나. bool 을 정수로 받지 않는다(`True` 가 1분이 되면 아무도 못 찾는다).
+
+    `block` 은 오류 문구에 붙일 정책 블록 이름이다 — 「어느 블록의 어느 키가 문제인가」가
+    메시지만 보고 드러나야 한다. 기본값은 호출이 가장 많은 `idle_reclaim`.
+    """
     val = data.get(key, default)
     if isinstance(val, bool) or not isinstance(val, (int, float)) or val != int(val):
-        raise ValueError(f"idle_reclaim.{key} 는 정수여야 합니다(받은 값: {val!r})")
+        raise ValueError(f"{block}.{key} 는 정수여야 합니다(받은 값: {val!r})")
     val = int(val)
     if val < minimum:
-        raise ValueError(f"idle_reclaim.{key} 는 {minimum} 이상이어야 합니다(받은 값: {val})")
+        raise ValueError(f"{block}.{key} 는 {minimum} 이상이어야 합니다(받은 값: {val})")
     return val
 
 
@@ -190,6 +238,8 @@ class Policy:
     guards: tuple[Guard, ...] = ()
     #: 유휴 반납. 블록이 없으면 기본값(비활성) — 자동 발견으로는 만들 수 없는 설정이다.
     idle_reclaim: IdleReclaim = IdleReclaim()
+    #: 폭주 차단기 한도. 블록이 없으면 코드 기본값(자동 발견이 만들 수 없는 설정이다).
+    limits: Limits = Limits()
 
     # ── 파생 조회 ─────────────────────────────────────────────────────────
     @property
@@ -260,6 +310,17 @@ class Policy:
                 #    감시자는 끄고, 사유는 들고 가서 매 제출 응답의 경고로 드러낸다.
                 _log.warning("idle_reclaim 정책 블록이 잘못돼 비활성으로 둡니다: %s", exc)
                 idle_reclaim = IdleReclaim(enabled=False, error=str(exc))
+        lim = data.get("limits")
+        if lim is None:
+            limits = Limits()
+        else:
+            try:
+                limits = Limits.from_dict(lim)
+            except ValueError as exc:
+                # idle_reclaim 과 같은 처리: 블록 하나가 틀렸다고 정책 전체(GPU 타입·파티션)를
+                # 날리지 않는다. 한도는 기본값으로 돌리고 사유만 들고 간다.
+                _log.warning("limits 정책 블록이 잘못돼 기본 한도를 씁니다: %s", exc)
+                limits = Limits(error=str(exc))
         return cls(
             gpu_types=types,
             any_partition=data.get("any_partition", "local"),
@@ -267,6 +328,7 @@ class Policy:
             scopes=scopes,
             guards=guards,
             idle_reclaim=idle_reclaim,
+            limits=limits,
         )
 
     @classmethod

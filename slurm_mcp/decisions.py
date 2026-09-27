@@ -73,13 +73,20 @@ IDLE_SHARED_FIELDS = (
     "fb_mib", "action", "idle_reason", "n_targets",
 )
 
+#: 제출 실패의 **원인 분류**와 재시도 대기(초). 열거값 하나와 정수 하나라 사람이 쓴
+#: 문장·경로가 샐 자리가 없다 — 그래서 자유 문장인 `error` 는 계속 공유하지 않으면서도
+#: 「차단(rate_limited)인가 sbatch 오류인가」는 남의 계정에서도 셀 수 있다.
+#: (2026-09-23: 공유 로그에 `submit_failed` 만 있고 원인이 없어, 스윕이 차단돼 잡 2건을
+#:  잃은 사고의 사후 분석이 이벤트 시각 추정에 의존했다.)
+FAILURE_SHARED_FIELDS = ("error_kind", "retry_after_s")
+
 SHARED_FIELDS = (
     "ts", "event", "user", "call_id", "elapsed_ms", "path",
     "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
     "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
     "candidates", "seen_free", "excluded_nodes", "excluded_detail",
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
-) + IDLE_SHARED_FIELDS
+) + IDLE_SHARED_FIELDS + FAILURE_SHARED_FIELDS
 
 # 한 줄에 남길 노드 필드. availability 노드 dict의 부분집합(전체를 그대로 쓰지 않는 건
 # 스키마를 계약으로 고정해 두려는 것 — 판정과 무관한 필드가 늘어도 로그는 안 흔들린다).

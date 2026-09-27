@@ -75,8 +75,10 @@ claude mcp add slurm -- ssh you@submit-host -- slurm-mcp
 With no configuration the server discovers GPU types, partitions and GRES names from `sinfo`.
 That is enough for most clusters.
 
-A site with local quirks can describe them in `~/.config/slurm-mcp/policy.json` (or point
-`SLURM_MCP_POLICY` at a file):
+A site with local quirks can describe them in a policy file. The first file that exists
+wins: `$SLURM_MCP_POLICY`, then `~/.config/slurm-mcp/policy.json`, then
+`/etc/slurm-mcp/policy.json` — a personal file means the site file is not read at all, so
+copy into it whatever you still want from the site defaults.
 
 ```json
 {
@@ -171,13 +173,41 @@ touched — this is politeness added to the jobs this tool creates, not enforcem
 watchdog is launched with `/usr/bin/python3` (jobs inherit the submitter's environment, so a
 bare `python3` could resolve to a conda/venv interpreter); it needs nothing but the stdlib.
 
+## Submit rate limit
+
+One server process is one agent session, and `submit_job` refuses more than
+`max_submits_per_min` successful submissions in any 60-second window inside it. The default
+is **12**, measured rather than guessed: across users, the busiest legitimate minute in our
+decision log was 7 submissions (a hyper-parameter sweep), while a runaway script managed 895
+attempts in 5 seconds. Twelve is about twice that legitimate peak, and the runaway is still
+stopped after 12. One power user peaked at 16 — a site with that pattern raises the number
+below rather than going unlimited.
+
+```json
+{"limits": {"max_submits_per_min": 12}}
+```
+
+Precedence, first one wins: `SLURM_MCP_MAX_SUBMITS_PER_MIN` when it is set to a non-empty
+value (**including `0`**), then the policy file, then the built-in default. `0` blocks every
+submission — that is the kill switch an evaluation harness uses to make real submission
+impossible, so a policy file must not be able to raise it. The policy file is read once,
+lazily, on the first submission of the process; the limit does not change mid-session.
+
+When the limiter trips, `submit_job` returns `error_kind: "rate_limited"` plus
+`retry_after_s` — whole seconds until the oldest submission leaves the window — and the error
+message says the same. Other failures are labelled `error_kind: "sbatch_error"` (sbatch itself
+refused) or `"slurm_unavailable"` (not a submit host). The label, never the free-text message,
+is what reaches the shared decision log, so a site can count how often the limiter fired
+without publishing anyone's paths.
+
 ## Limits (read before you trust it)
 
 - **This is ergonomics, auditability and footgun prevention — not enforcement.** As long as
   users have SSH access to compute nodes, the guardrails here can be bypassed. Real enforcement
   is `pam_slurm_adopt`, `job_submit/lua` and QOS, all outside this project.
 - **Rate limits are per process, best effort.** Two sessions are two processes; there is no
-  shared state to bound total usage. Per-user quotas belong in Slurm QOS.
+  shared state to bound total usage. Per-user quotas belong in Slurm QOS. The knob and its
+  default live in [Submit rate limit](#submit-rate-limit).
 - **MCP approval annotations are UX hints,** not a security boundary — the spec says so, and
   headless clients auto-deny rather than prompt.
 - **Multi-type GPU nodes are not supported** (one GRES type per node is assumed).

@@ -73,6 +73,7 @@ SHARED_FIELDS = (
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
     "idle_minutes", "samples", "gpu_uuids", "util_last", "cpu_delta_s_last",
     "fb_mib", "action", "idle_reason", "n_targets",
+    "error_kind", "retry_after_s",
 )
 
 FILE_MODE = 0o600
