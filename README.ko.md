@@ -265,3 +265,8 @@ claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
 | `SLURM_MCP_INFLIGHT_PATH` | `~/.cache/slurm-mcp/inflight.jsonl` | 장부 경로. 같은 계정의 여러 세션이 flock 으로 함께 쓴다 |
 | `SLURM_MCP_INFLIGHT_TTL_S` | `180` | 장부 항목 수명(초). 이보다 오래된 제출은 보정에 쓰지 않는다 |
 | `SLURM_MCP_STALE_CHECK_S` | `60` | 디스크의 패키지가 이 세션의 기동 판과 달라졌는지 다시 보는 간격(초). 달라졌으면 재시작 전까지 모든 응답 `notices` 에 `stale_server` |
+| `SLURM_MCP_INTERP_CHECK` | (미설정=켜짐) | `0`이면 인터프리터 부재 확인 끔(probe HTTP 도 안 나간다). 켜져 있으면 스크립트의 venv·python 경로를 control(공유 경로)과 노드 probe 로 확인해 **경고만** 싣는다(제출은 막지 않는다) |
+| `SLURM_MCP_PROBE_AGENTS` | (미설정) | 인터프리터 probe `node=URL` 콤마 목록. 미설정 노드는 `http://<node>:7779` 유도 |
+| `SLURM_MCP_PROBE_TOKEN` | (미설정) | 있으면 probe 요청에 `Authorization: Bearer <값>` |
+| `SLURM_MCP_PROBE_TIMEOUT` | `1.5` | probe HTTP 타임아웃(초). 노드는 병렬로 묻고, 무응답 probe 는 60초간 다시 묻지 않는다(결과 캐시 300초) |
+| `SLURM_MCP_SHARED_PREFIXES` | `/home/,/data/` | 모든 노드에서 같은 경로로 보이는 접두사. 이 안의 링크는 control 이 직접 따라가고, 밖으로 나가는 경로만 노드 probe 에 묻는다 |

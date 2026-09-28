@@ -28,7 +28,8 @@ import uuid
 
 from fastmcp import FastMCP
 
-from . import config, availability, decisions, inflight, parse, placement, staleness, submit
+from . import (config, availability, decisions, inflight, interp, parse, placement, staleness,
+               submit)
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -272,6 +273,58 @@ def _inflight_record(rr: submit.RenderResult, job_id, call_id: str, gpus: int, *
                         node_hint=node_hint, call_id=call_id)
     except Exception:  # noqa: BLE001
         pass
+
+
+# ── 인터프리터 부재 확인 ──────────────────────────────────────────────────────
+# venv 의 python 이 노드마다 다른 시스템 파이썬을 가리키면 잡이 그 줄에서 죽고, set -e 가 없으면
+# 곧바로 COMPLETED 로 남는다(2026-09-23 실사고, `interp.py`). 렌더된 **최종 스크립트**로 확인하고
+# 결과는 경고·요약으로만 싣는다 — 이 확인 때문에 제출을 막거나 거부하지 않는다.
+
+def _interp_script(rr: submit.RenderResult) -> str:
+    """확인할 스크립트 — 렌더러가 넣은 감시자 줄은 뺀다. 그 줄은 백그라운드(`&`)에 stderr 를
+    버리므로 인터프리터가 없어도 잡이 죽지 않는다(「그 줄에서 죽는다」는 경고가 틀린 말이 된다)."""
+    return "\n".join(ln for ln in rr.script.splitlines()
+                     if not (ln.startswith("setsid nohup ") and submit.WATCHDOG_REL in ln))
+
+
+def _interp_targets(plc: dict, avail: dict, rr: submit.RenderResult, pol, candidates) -> list:
+    """두뇌 경로에서 잡이 뜰 수 있는 노드. 정한 노드(node_hint)가 있으면 그것 하나, 없으면(큐 대기)
+    그 타입의 스케줄 가능 노드 전부. 스크립트가 --partition 을 바꿨으면 그 파티션의 타입으로 본다."""
+    try:
+        part = rr.directives.get("partition") or plc.get("partition")
+        if part == plc.get("partition"):
+            if plc.get("node_hint"):
+                return [plc["node_hint"]]
+            types = {plc["gpu_type"]} if plc.get("gpu_type") else set(candidates or ())
+        else:
+            types = {t.name for t in pol.gpu_types if t.partition == part}
+        return [n.get("node") for n in (avail.get("nodes") or [])
+                if n.get("node") and n.get("gpu_type") in types
+                and placement._is_up_state(n.get("state", ""))]   # 두뇌와 같은 「가동 중」 기준
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _interp_check(rr: submit.RenderResult, targets, skip_reason: str | None = None) -> dict:
+    try:
+        return interp.check_script(_interp_script(rr), HOME, targets, skip_reason=skip_reason)
+    except Exception:  # noqa: BLE001 — check_script 자체도 삼키지만 한 겹 더
+        return {"warnings": [], "summary": {"skipped": "error"}}
+
+
+def _interp_apply(payload: dict, report: dict) -> None:
+    """확인 결과를 응답에 싣는다 — 경고는 warnings 로, 요약은 확인할 경로가 있었을 때만 interp_check 로."""
+    payload["warnings"] += report.get("warnings") or []
+    summary = report.get("summary")
+    if summary and summary.get("candidates"):
+        payload["interp_check"] = summary
+
+
+def _interp_note(report: dict) -> str:
+    """note(에이전트가 가장 먼저 읽는 문장) 앞에 붙일 한 줄. 경고가 없으면 빈 문자열."""
+    n = len(report.get("warnings") or [])
+    return (f"인터프리터 확인 경고 {n}건(warnings 참고) — 이대로면 잡이 인터프리터를 부르는 줄에서 "
+            "바로 죽을 수 있습니다. ") if n else ""
 
 
 # ── 유휴 반납(idle reclaim) ───────────────────────────────────────────────────
@@ -664,12 +717,17 @@ def submit_job(
         payload = _base_payload(rr, dry_run)
         payload["warnings"] += idle_warnings
         _idle_payload(payload, spec)
+        # 인터프리터 확인: 이 경로는 가용 현황을 수집하지 않아 파티션에 어느 노드가 있는지 모른다 —
+        # 노드 probe 는 건너뛰고(요약 skipped) control 이 직접 보는 공유 경로 확인만 한다.
+        interp_report = _interp_check(rr, [], skip_reason="escape_no_partition_nodes")
+        _interp_apply(payload, interp_report)
         jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
         _ev(t0, 
             "placement", call_id=call_id, user=USER, path="escape", requested_gpu=None,
             gpus=gpus, decision="escape", gpu_type=None, partition=partition, node_hint=None,
             failed_over=False, queued=False, excluded_nodes=[], reason="partition 명시 — 두뇌 우회",
-            job_name=jn, dry_run=dry_run, script_sha256=sha, **ev_extras,
+            job_name=jn, dry_run=dry_run, script_sha256=sha,
+            interp_check=interp_report.get("summary"), **ev_extras,
         )
         if rr.rejected:
             _ev(t0, "rejected", call_id=call_id, user=USER, path="escape",
@@ -677,7 +735,8 @@ def submit_job(
             payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고."
             return payload
         if dry_run:
-            payload["note"] = "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출하세요."
+            payload["note"] = (_interp_note(interp_report)
+                               + "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출하세요.")
             return payload
         _run_sbatch(payload, rr)
         if payload.get("submitted"):
@@ -687,7 +746,8 @@ def submit_job(
                                 job_id=str(jid), job_name=jn, partition=partition,
                                 decision="escape", failed_over=False, script_sha256=sha, dry_run=dry_run,
                                 **ev_extras)
-            payload["note"] = (f"제출됨(partition={partition}). get_job_status('{jid}')로 상태, "
+            payload["note"] = (_interp_note(interp_report)
+                               + f"제출됨(partition={partition}). get_job_status('{jid}')로 상태, "
                                f"get_job_log('{jid}')로 로그 확인.")
         else:
             _ev(t0, "submit_failed", call_id=call_id, user=USER, path="escape",
@@ -776,9 +836,14 @@ def submit_job(
     )
     rr = submit.render(spec, HOME)
 
+    # 7-1) 인터프리터 부재 확인 — 잡이 뜰 노드에 스크립트의 인터프리터가 있는가(막지 않는다).
+    candidates = _candidates_for_audit(gpu, allow_failover, failover_scope, pol)
+    interp_report = _interp_check(rr, _interp_targets(plc, avail, rr, pol, candidates))
+
     # 8) payload 조립(v1 구조 + 배치 확장).
     payload = _base_payload(rr, dry_run)
     payload["warnings"] += idle_warnings
+    _interp_apply(payload, interp_report)
     _idle_payload(payload, spec)
     payload.update(
         requested_gpu=gpu, gpus=gpus, placement=plc,
@@ -796,9 +861,9 @@ def submit_job(
         # `candidates` 는 스코프 이름이 아니라 **해석된 후보 타입 순서**다 — 이게 없으면 감사기가
         # 후보 풀을 가정해야 한다(2026-09-08 abx/audit_placement.py 리뷰에서 나온 요구).
         failover_scope=failover_scope, allow_failover=allow_failover,
-        candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
+        candidates=candidates,
         seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
-        inflight_demand=inflight_demand,
+        inflight_demand=inflight_demand, interp_check=interp_report.get("summary"),
         **ev_extras,
     )
     if rr.rejected:
@@ -814,7 +879,8 @@ def submit_job(
     current = (plc["decision"], plc["partition"])
     if dry_run:
         _cache_put(key, current)
-        payload["note"] = "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출"
+        payload["note"] = (_interp_note(interp_report)
+                           + "dry_run: 제출하지 않음. 확인 후 dry_run=False로 다시 호출")
         return payload
     cached = _PLACEMENT_CACHE.get(key)
     if cached is not None and cached != current:
@@ -846,7 +912,8 @@ def submit_job(
             summary = "전 후보 사용 중이라 큐 대기로 제출됨(PENDING) — 자리 나면 자동 실행."
         else:
             summary = plc["reason"]
-        payload["note"] = (f"{summary} get_job_status('{jid}')로 상태, "
+        payload["note"] = (_interp_note(interp_report)
+                           + f"{summary} get_job_status('{jid}')로 상태, "
                            f"get_job_log('{jid}')로 로그 확인.")
     else:
         _ev(t0, "submit_failed", call_id=call_id, user=USER, path="brain",

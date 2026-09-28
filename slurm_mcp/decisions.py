@@ -283,6 +283,10 @@ def log_event(event: str, **fields) -> None:
       `all_full` 에는 같은 수요가 `inflight_demand` 로 실린다(없으면 None). `seen_free` 는 보정
       **전** 실측이다 — 두뇌가 실제로 본 노드별 free 는 `seen_free.by_node` 에 `adjustments` 의
       `after` 를 덮어쓴 값이다.
+
+    - `placement`(두 경로)의 `interp_check` — 인터프리터 부재 확인 요약(`interp.check_script`,
+      꺼져 있으면 None): `candidates`·`nodes`·`node_local`·`shared_missing`·`missing`·`unknown`·
+      `skipped` 등. 사용자 경로가 들어 있어 공유 사본 화이트리스트에는 넣지 않는다.
     """
     try:
         log_decision(event, dict(fields))
