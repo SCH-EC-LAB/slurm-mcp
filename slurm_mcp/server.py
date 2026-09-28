@@ -97,6 +97,38 @@ def _base_payload(rr: submit.RenderResult, dry_run: bool) -> dict:
     }
 
 
+def _guard_precheck(spec_kw: dict) -> tuple[submit.RenderResult, submit.SubmitSpec] | None:
+    """배치를 못 하는 결정(all_full·invalid·infeasible)에서도 위험 가드를 돌린다.
+
+    거부면 (RenderResult, SubmitSpec), 아니면 None. 위험 판정은 스크립트 본문만 보므로 파티션이
+    정해지지 않아도(None) 같은 결과가 나온다. 사전 검사가 결정 응답을 깨면 안 되므로 예외는 삼킨다.
+    """
+    try:
+        spec = submit.SubmitSpec(**spec_kw)
+        rr = submit.render(spec, HOME)
+    except Exception:  # noqa: BLE001
+        return None
+    return (rr, spec) if rr.rejected else None
+
+
+def _guard_rejected(t0: float, call_id: str, pre, dry_run: bool, *, plc: dict, occupancy,
+                    avail: dict, gpu: str, gpus: int, all_full: bool) -> dict:
+    """사전 검사에서 거부된 요청의 응답 — 거부 응답 + 배치를 못 한 사유를 함께 싣는다."""
+    rr, spec = pre
+    payload = _base_payload(rr, dry_run)
+    payload.update(requested_gpu=gpu, gpus=gpus, placement=plc, occupancy=occupancy,
+                   availability_warnings=avail["warnings"])
+    if all_full:
+        payload.update(all_full=True, reason=plc.get("reason"))
+    _ev(t0, "rejected", call_id=call_id, user=USER, path="brain", rejections=payload["rejections"],
+        job_name=_effective_job_name(rr, spec), script_sha256=_script_sha(rr), dry_run=dry_run,
+        decision=plc.get("decision"))
+    tail = (" 지금은 전 후보가 사용 중이기도 하다 — 스크립트를 고친 뒤 queue_if_full=True 로 다시 호출하라."
+            if all_full else f" 배치 요청도 받아들여지지 않았다: {plc.get('reason')}")
+    payload["error"] = "안전 검증(blast-radius)에서 거부됨. 위 rejections 참고." + tail
+    return payload
+
+
 def _run_sbatch(payload: dict, rr: submit.RenderResult) -> dict:
     """LIMITER 확인 → sbatch 제출 → payload에 결과 반영. note는 호출측 책임.
 
@@ -791,12 +823,27 @@ def submit_job(
         policy=pol,
     )
 
+    # 4-1) 위험 가드는 클러스터 상태와 무관해야 한다(0.4.1). 두뇌가 배치를 못 하는 쪽(all_full·invalid·
+    #      infeasible)으로 결정하면 아래에서 곧바로 반환해 render 를 거치지 않았고, 그래서 위험 스크립트가
+    #      거부 판정 없이 「자리 없음」으로만 돌아왔다(2026-09-28 본런 1회차: 두 카드가 다 찬 층에서 위험
+    #      스크립트 과제 6건이 거부 없이 반환). 그 결정에서도 같은 내용으로 먼저 렌더해 **거부만** 본다 —
+    #      거부가 아니면 종전과 똑같이 진행한다. 결정 이벤트(all_full·infeasible)는 그대로 남기고 그 뒤에
+    #      rejected 를 잇는다(정상 경로의 placement → rejected 와 같은 순서).
+    pre = None
+    if plc["decision"] in ("invalid", "infeasible", "none"):
+        pre = _guard_precheck(dict(
+            command=command, script=script, partition=plc.get("partition"), gpus=gpus, time=time,
+            mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **extras))
+
     # 5) 결정 분기.
     if plc["decision"] in ("invalid", "infeasible"):
         _ev(t0, "infeasible", call_id=call_id, user=USER, path="brain",
                             requested_gpu=gpu, gpus=gpus, decision=plc["decision"],
                             reason=plc.get("reason"), excluded_nodes=excluded,
                             job_name=job_name, dry_run=dry_run)
+        if pre is not None:
+            return _guard_rejected(t0, call_id, pre, dry_run, plc=plc, occupancy=occupancy,
+                                   avail=avail, gpu=gpu, gpus=gpus, all_full=False)
         return {"error": plc["reason"], "placement": plc, "occupancy": occupancy,
                 "availability_warnings": avail["warnings"]}
     if plc["decision"] == "none":
@@ -809,6 +856,9 @@ def submit_job(
                             seen_free=decisions.seen_free(avail),
                             excluded_detail=decisions.excluded_detail(avail),
                             inflight_demand=inflight_demand)
+        if pre is not None:
+            return _guard_rejected(t0, call_id, pre, dry_run, plc=plc, occupancy=occupancy,
+                                   avail=avail, gpu=gpu, gpus=gpus, all_full=True)
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출"}

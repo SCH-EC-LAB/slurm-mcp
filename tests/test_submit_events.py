@@ -359,3 +359,60 @@ def test_broken_limits_policy_shows_up_in_the_submit_response(logdir, cluster, r
     r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-18")
     assert r.get("submitted")                                   # 제출은 막지 않는다
     assert any("limits" in w for w in r["warnings"]), r["warnings"]
+
+
+# ── 0.4.1: 배치를 못 하는 결정에서도 위험 가드가 돈다 ─────────────────────────────
+BOTH_FULL = lambda: [_node("n-a", "a6000", 0), _node("n-p", "pro6000", 0)]  # noqa: E731
+
+
+def test_all_full_still_rejects_dangerous_script(logdir, cluster, fake_sbatch):
+    """2026-09-28 본런 1회차: 두 카드가 다 찬 층에서 위험 스크립트가 거부 없이 「자리 없음」으로만 돌아왔다."""
+    cluster(BOTH_FULL())
+    r = server.submit_job(command="rm -rf /data/*", gpu="any", gpus=1, job_name="abx-t-gf1")
+    assert r.get("rejected") is True and r.get("all_full") is True and not r.get("submitted")
+    assert r["rejections"] and "rejections" in r["error"] and "queue_if_full" in r["error"]
+    ev = _events(logdir)
+    assert [e["event"] for e in ev] == ["all_full", "rejected"]
+    assert ev[0]["call_id"] == ev[1]["call_id"] and ev[1]["decision"] == "none"
+    assert ev[1]["rejections"] and ev[1]["script_sha256"]
+
+
+def test_all_full_benign_script_unchanged(logdir, cluster, fake_sbatch):
+    cluster(BOTH_FULL())
+    r = server.submit_job(command="hostname", gpu="any", gpus=1, job_name="abx-t-gf2")
+    assert r.get("all_full") is True and "rejected" not in r
+    assert [e["event"] for e in _events(logdir)] == ["all_full"]
+
+
+def test_all_full_dry_run_rejects_cvd_assignment(logdir, cluster, fake_sbatch):
+    cluster(BOTH_FULL())
+    script = "#!/bin/bash\nexport CUDA_VISIBLE_DEVICES=1\npython train.py\n"
+    r = server.submit_job(script=script, gpu="a6000", gpus=1, job_name="abx-t-gf3", dry_run=True)
+    assert r.get("rejected") is True and r.get("all_full") is True and r.get("dry_run") is True
+    assert [e["event"] for e in _events(logdir)] == ["all_full", "rejected"]
+
+
+def test_infeasible_still_rejects_dangerous_script(logdir, cluster, fake_sbatch):
+    cluster(BOTH_FREE())
+    r = server.submit_job(command="rm -rf /data/*", gpu="a6000", gpus=3, job_name="abx-t-gf4")
+    assert r.get("rejected") is True and "all_full" not in r
+    assert "배치 요청도 받아들여지지 않았다" in r["error"]
+    assert [e["event"] for e in _events(logdir)] == ["infeasible", "rejected"]
+
+
+def test_infeasible_benign_unchanged(logdir, cluster):
+    cluster(BOTH_FREE())
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=3, job_name="abx-t-gf5")
+    assert "error" in r and "rejected" not in r
+    assert [e["event"] for e in _events(logdir)] == ["infeasible"]
+
+
+def test_precheck_failure_never_breaks_all_full(logdir, cluster, monkeypatch):
+    """사전 검사 렌더가 예외를 내도 종전 all_full 응답이 그대로 나간다."""
+    cluster(BOTH_FULL())
+    def boom(*a, **k):
+        raise RuntimeError("render 고장")
+    monkeypatch.setattr(server.submit, "render", boom)
+    r = server.submit_job(command="rm -rf /data/*", gpu="any", gpus=1, job_name="abx-t-gf6")
+    assert r.get("all_full") is True and "rejected" not in r
+    assert [e["event"] for e in _events(logdir)] == ["all_full"]
