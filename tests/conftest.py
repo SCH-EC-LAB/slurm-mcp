@@ -57,6 +57,48 @@ def _isolate_decisions_log(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_inflight_ledger(monkeypatch, tmp_path):
+    """in-flight 장부(`inflight.py`)를 테스트마다 임시 파일로 격리한다.
+
+    🔴 격리하지 않으면 제출 테스트가 **실제 장부** `~/.cache/slurm-mcp/inflight.jsonl` 에 가짜
+    job_id 를 남긴다. 배포 호스트에서 테스트를 돌리면 그 뒤 TTL(180초) 동안 같은 계정의 실제
+    서버가 그 항목을 「방금 낸 내 잡」으로 읽어 배치를 틀어 버린다(판정 로그 오염 2026-09-08 과
+    같은 종류). 테스트끼리도 서로의 제출을 보면 안 된다 — 한 테스트의 제출이 다음 테스트의
+    배치를 바꾼다.
+    """
+    monkeypatch.setenv("SLURM_MCP_INFLIGHT_PATH", str(tmp_path / "inflight" / "inflight.jsonl"))
+    monkeypatch.delenv("SLURM_MCP_INFLIGHT", raising=False)
+    monkeypatch.delenv("SLURM_MCP_INFLIGHT_TTL_S", raising=False)
+
+
+#: 테스트 중 probe 에 나가려던 요청(URL). 테스트가 직접 가짜 urlopen 을 끼우면 여기엔 안 쌓인다.
+PROBE_ATTEMPTS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _isolate_interp_probe(monkeypatch):
+    """인터프리터 확인(`interp.py`)이 테스트에서 **네트워크를 절대 타지 않게** 막고 캐시를 비운다.
+
+    🔴 제출 테스트의 스크립트에 venv 경로가 있으면 서버가 가짜 노드 이름(`node-a` 등)으로 probe 에
+    HTTP 를 건다 — 이름이 풀리는 망이면 실제 호스트에 닿는다. urlopen 을 「도달 불가」로 바꿔
+    두면 서버 쪽 동작은 probe 가 없을 때와 같다(모름 → 경고 없음). probe 를 시험하는 테스트는 이
+    위에서 자기 가짜 urlopen 을 다시 끼운다. 결과 캐시(프로세스 전역)도 테스트마다 비운다.
+    """
+    from slurm_mcp import interp
+
+    def _no_network(req, *a, **kw):
+        PROBE_ATTEMPTS.append(getattr(req, "full_url", req))
+        raise OSError("테스트에서는 probe 에 접속하지 않는다")
+    monkeypatch.setattr(interp, "urlopen", _no_network)
+    for name in (interp.SWITCH_ENV, interp.AGENTS_ENV, interp.TOKEN_ENV, interp.TIMEOUT_ENV,
+                 interp.PREFIXES_ENV):
+        monkeypatch.delenv(name, raising=False)
+    interp.clear_cache()
+    yield
+    interp.clear_cache()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_process_policy(monkeypatch, tmp_path):
     """프로세스 캐시 정책이 테스트 간에 새지 않게 한다.
 

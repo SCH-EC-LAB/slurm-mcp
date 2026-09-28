@@ -74,6 +74,9 @@ SHARED_FIELDS = (
     "idle_minutes", "samples", "gpu_uuids", "util_last", "cpu_delta_s_last",
     "fb_mib", "action", "idle_reason", "n_targets",
     "error_kind", "retry_after_s",
+    "inflight_demand", "n_entries", "demand", "adjustments", "squeue_ok",
+    "boot_version", "boot_src_sha", "disk_version", "disk_src_sha",
+    "interp_summary",
 )
 
 FILE_MODE = 0o600

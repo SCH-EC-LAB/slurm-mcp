@@ -426,3 +426,13 @@ def idle_policy() -> IdleReclaim:
     """
     pol = _CACHED if _CACHED is not None else load_policy()
     return pol.idle_reclaim if pol is not None else IdleReclaim()
+
+
+def known_policy() -> Policy | None:
+    """프로세스 캐시 정책, 없으면 정책 **파일**(자동 발견 없이). 둘 다 없으면 None.
+
+    가용 현황을 수집하지 않는 이스케이프 경로가 파티션 → GPU 타입을 되짚을 때 쓴다
+    (in-flight 장부). `get_policy()` 를 피하는 이유는 `idle_policy()` 와 같다 — 재료 없이
+    부르면 빈 정책이 나온다.
+    """
+    return _CACHED if _CACHED is not None else load_policy()

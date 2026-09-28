@@ -80,13 +80,30 @@ IDLE_SHARED_FIELDS = (
 #:  잃은 사고의 사후 분석이 이벤트 시각 추정에 의존했다.)
 FAILURE_SHARED_FIELDS = ("error_kind", "retry_after_s")
 
+#: 자기 제출 기억(`inflight_adjust` 이벤트, placement·all_full 의 `inflight_demand`). GPU 타입·노드
+#: 이름·장수·참거짓뿐이라 사용자가 친 경로·명령이 섞일 자리가 없다 — 「연달아 낸 잡 보정이 실제로
+#: 몇 번, 어느 노드에서 일어났나」를 남의 계정에서도 셀 수 있게 싣는다.
+#: 🔴 `demand`·`adjustments` 처럼 흔한 이름이다 — 이 이름에 문장·경로를 담는 이벤트를 새로 만들지
+#: 말 것(`reason` 과 같은 함정: 이름이 같으면 필터가 못 가른다).
+INFLIGHT_SHARED_FIELDS = ("inflight_demand", "n_entries", "demand", "adjustments", "squeue_ok")
+
+#: 버전 불일치(`stale_server`) — 판 문자열과 16자리 소스 해시뿐. 같은 이벤트의 `pkg_dir`(설치 경로)은
+#: 싣지 않는다.
+STALE_SHARED_FIELDS = ("boot_version", "boot_src_sha", "disk_version", "disk_src_sha")
+
+#: 인터프리터 확인 — 원본 `interp_check` 에는 사용자가 친 venv 경로와 따라간 링크 경로가 들어 있어
+#: **싣지 않는다.** 대신 개수·노드 이름·건너뛴 사유(열거값)만 담은 `interp_summary`
+#: (`interp.share_summary`)를 싣는다.
+INTERP_SHARED_FIELDS = ("interp_summary",)
+
 SHARED_FIELDS = (
     "ts", "event", "user", "call_id", "elapsed_ms", "path",
     "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
     "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
     "candidates", "seen_free", "excluded_nodes", "excluded_detail",
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
-) + IDLE_SHARED_FIELDS + FAILURE_SHARED_FIELDS
+) + IDLE_SHARED_FIELDS + FAILURE_SHARED_FIELDS + INFLIGHT_SHARED_FIELDS + STALE_SHARED_FIELDS \
+    + INTERP_SHARED_FIELDS
 
 # 한 줄에 남길 노드 필드. availability 노드 dict의 부분집합(전체를 그대로 쓰지 않는 건
 # 스키마를 계약으로 고정해 두려는 것 — 판정과 무관한 필드가 늘어도 로그는 안 흔들린다).
@@ -268,9 +285,27 @@ def log_event(event: str, **fields) -> None:
     """`submit_job` 계열 이벤트 한 건. `log_decision` 과 같은 파일·같은 불변식(절대 fail-silent).
 
     이벤트: placement / rejected / guard / all_full / infeasible / placement_changed /
-    submitted / submit_failed. 공통 필드 `call_id`(호출 단위 조인 키)·`user`·`path`(brain|escape).
-    `placement` 는 결정을, 나머지는 그 결정의 결과를 남긴다. 실험 메타(팔·과제·상태)는 여기 없다 —
-    `job_name` 접두사로 런처가 인코딩한다(MCP 는 실험을 모른다).
+    submitted / submit_failed / inflight_adjust / stale_server. 공통 필드 `call_id`(호출 단위 조인
+    키)·`user`·`path`(brain|escape). `placement` 는 결정을, 나머지는 그 결정의 결과를 남긴다. 실험
+    메타(팔·과제·상태)는 여기 없다 — `job_name` 접두사로 런처가 인코딩한다(MCP 는 실험을 모른다).
+
+    - `stale_server` — 제출과 무관하다(`call_id` 없음, `path="server"`). 디스크의 패키지가 이
+      프로세스의 기동 판과 달라졌음을 **프로세스당 처음 한 번** 남긴다(`staleness.py`):
+      `boot_version`·`boot_src_sha`·`disk_version`·`disk_src_sha`·`pid`·`pkg_dir`. 공유본에는 판·해시
+      네 개만 나간다(`STALE_SHARED_FIELDS`).
+
+    - `inflight_adjust` — 두뇌 경로가 결정 **직전에** 남긴다(같은 `call_id`). 가용 현황에 아직 안
+      보이는 내 직전 제출(`inflight.py`) 때문에 free 를 깎았다: `n_entries`(TTL 안 장부 항목 수)·
+      `demand`({gpu_type: 장수})·`adjustments`([{node, gpu_type, before, after}])·`squeue_ok`
+      (False 면 squeue 를 못 물어 장부를 전부 셌다). 수요가 없으면 남기지 않는다. `placement`·
+      `all_full` 에는 같은 수요가 `inflight_demand` 로 실린다(없으면 None). `seen_free` 는 보정
+      **전** 실측이다 — 두뇌가 실제로 본 노드별 free 는 `seen_free.by_node` 에 `adjustments` 의
+      `after` 를 덮어쓴 값이다. 이 필드들은 공유본에도 나간다(`INFLIGHT_SHARED_FIELDS`).
+
+    - `placement`(두 경로)의 `interp_check` — 인터프리터 부재 확인 요약(`interp.check_script`,
+      꺼져 있으면 None): `candidates`·`nodes`·`node_local`·`shared_missing`·`missing`·`unknown`·
+      `skipped` 등. 사용자 경로가 들어 있어 공유 사본 화이트리스트에는 넣지 않는다. 같은 이벤트의
+      `interp_summary`(개수·노드 이름·`skipped` 만, `interp.share_summary`)가 대신 공유본에 나간다.
     """
     try:
         log_decision(event, dict(fields))
