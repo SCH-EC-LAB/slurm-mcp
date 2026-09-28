@@ -98,7 +98,7 @@ INTERP_SHARED_FIELDS = ("interp_summary",)
 
 SHARED_FIELDS = (
     "ts", "event", "user", "call_id", "elapsed_ms", "path",
-    "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
+    "decision", "requested_gpu", "gpu_alias", "gpus", "gpu_type", "partition", "node_hint",
     "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
     "candidates", "seen_free", "excluded_nodes", "excluded_detail",
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
@@ -301,6 +301,10 @@ def log_event(event: str, **fields) -> None:
       `all_full` 에는 같은 수요가 `inflight_demand` 로 실린다(없으면 None). `seen_free` 는 보정
       **전** 실측이다 — 두뇌가 실제로 본 노드별 free 는 `seen_free.by_node` 에 `adjustments` 의
       `after` 를 덮어쓴 값이다. 이 필드들은 공유본에도 나간다(`INFLIGHT_SHARED_FIELDS`).
+
+    - 두뇌 경로의 `requested_gpu` 는 **정규화된** 이름(정책 이름 또는 any)이다(0.4.2). 사람이 친 표기가
+      달랐으면(`PRO6000`·`rtxpro6000`·`local` 등) 원래 표기를 `gpu_alias` 로 싣는다(같을 땐 필드 없음).
+      GPU 이름 표기뿐이라 공유본에도 나간다.
 
     - `placement`(두 경로)의 `interp_check` — 인터프리터 부재 확인 요약(`interp.check_script`,
       꺼져 있으면 None): `candidates`·`nodes`·`node_local`·`shared_missing`·`missing`·`unknown`·

@@ -29,6 +29,13 @@ SSH로 직접 들어가 점유하는 대신, **Slurm 경유(sbatch/squeue/scance
 + `failover_scope`(기본 `asan`) + `queue_if_full`(기본 False). `partition=`을 명시하면
 배치 두뇌를 **우회**하는 고급(v1) 경로다(이때만 `gpus=0` CPU-only 허용).
 
+`gpu=` 표기는 정책 기준으로 정규화한다(0.4.2). 대소문자·띄어쓰기·`-`·`_`·`NVIDIA`/`RTX` 접두사를 무시하고,
+GRES 이름·파티션 이름도 그 타입으로 받는다 — `A6000`·`RTX PRO 6000`·`rtxpro6000` 이 각각 a6000·pro6000 이다.
+`local`(=`any_partition`)·`all` 은 `any` 와 같고 **후보를 넓히지 않는다**(L40 까지는 `failover_scope="all"`).
+두 타입에 걸리는 표기는 추측하지 않고 거부한다. 판정 로그의 `requested_gpu` 는 정규화된 이름, 원래 표기는
+`gpu_alias` 다(2026-09-28 실측: 랩원이 두뇌를 거치지 않는 `partition="local"` 을 1,265번 썼고
+`gpu="rtxpro6000"` 이 13번 들어왔다).
+
 원시 `sbatch` 없이 쓸 수 있는 확장 파라미터(두뇌·`partition=` 두 경로 모두 지원):
 
 - `dependency` → `#SBATCH --dependency=<값>`. `after`/`afterok`/`afternotok`/`afterany`/`aftercorr`/

@@ -136,6 +136,12 @@ copy into it whatever you still want from the site defaults.
   otherwise fail late, after being scheduled.
 - **`scopes`** name subsets of types (e.g. exclude a WAN-attached node from automatic
   failover). `all` is always available.
+- **`gpu=` spellings are normalized against the policy** (0.4.2): case, spaces/`-`/`_`, and
+  `NVIDIA`/`RTX` prefixes are ignored, and a type's `gres_type` or `partition` also resolves to it —
+  `A6000`, `RTX PRO 6000` and `rtxpro6000` all mean `pro6000`/`a6000` here. `all` and the
+  `any_partition` (`local`) mean `any`; they do **not** widen the candidate set (use
+  `failover_scope="all"` for that). A spelling that matches two types is rejected, not guessed.
+  Decision logs keep the resolved name in `requested_gpu` and the original spelling in `gpu_alias`.
 
 ## Tools
 

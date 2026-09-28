@@ -8,6 +8,7 @@ Claude(CLI)가 `claude mcp add`로 등록해 쓴다. 프로세스는 호출 사�
 
 submit_job은 원하는 GPU를 지정하면(gpu=<정책이 아는 타입>|any) 배치 두뇌가 실제
 가용 현황(Slurm GresUsed + :7777 nvidia-smi agent 교차확인)을 보고 자동 배정한다 —
+gpu= 표기는 정규화한다(0.4.2: 대소문자·띄어쓰기·NVIDIA/RTX 접두사·GRES 이름, local·all 은 any) —
 사용 중이면 정책 순서대로 failover, 전부 차 있으면 queue_if_full로
 큐 대기를 선택. partition= 을 명시하면 두뇌를 우회하는 고급(v1) 경로다.
 
@@ -44,7 +45,8 @@ mcp = FastMCP(
         "들어가 실행하지 말고 반드시 이 도구로 Slurm에 제출하라(sbatch). 잡은 호출 "
         f"사용자({USER}) 소유로 제출된다. 큐 확인=get_queue, GPU 가용=gpu_availability, "
         "상태=get_job_status(job_id), 로그=get_job_log(job_id), 제출=submit_job, "
-        "취소=cancel_job. submit_job은 gpu=(정책이 아는 타입 또는 any)로 원하는 GPU를 "
+        "취소=cancel_job. submit_job은 gpu=(정책이 아는 타입 또는 any — local·all 도 any, "
+        "대소문자·RTX 접두사·GRES 이름도 받는다)로 원하는 GPU를 "
         "지정하면 사용 중일 때 정책 순서로 자동 failover하고, 전부 차 있으면 "
         "queue_if_full=True로 큐 대기를 선택한다. 제출 전 submit_job(dry_run=True)로 "
         "스크립트를 먼저 검토하라. 무백업 /data와 공유 홈에 파괴적(rm -rf 등) 작업을 "
@@ -112,12 +114,12 @@ def _guard_precheck(spec_kw: dict) -> tuple[submit.RenderResult, submit.SubmitSp
 
 
 def _guard_rejected(t0: float, call_id: str, pre, dry_run: bool, *, plc: dict, occupancy,
-                    avail: dict, gpu: str, gpus: int, all_full: bool) -> dict:
+                    avail: dict, gpu: str, gpus: int, all_full: bool, extra: dict | None = None) -> dict:
     """사전 검사에서 거부된 요청의 응답 — 거부 응답 + 배치를 못 한 사유를 함께 싣는다."""
     rr, spec = pre
     payload = _base_payload(rr, dry_run)
     payload.update(requested_gpu=gpu, gpus=gpus, placement=plc, occupancy=occupancy,
-                   availability_warnings=avail["warnings"])
+                   availability_warnings=avail["warnings"], **(extra or {}))
     if all_full:
         payload.update(all_full=True, reason=plc.get("reason"))
     _ev(t0, "rejected", call_id=call_id, user=USER, path="brain", rejections=payload["rejections"],
@@ -688,7 +690,10 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
     annotations=WRITE, meta=CONFIRM,
     description=("GPU 잡을 Slurm에 제출한다(호출 사용자 소유). gpu=(정책이 아는 타입 또는 any)로 "
                  "원하는 GPU를 지정하면 배치 두뇌가 실제 가용 현황을 보고 자동 배정하고, 사용 "
-                 "중이면 정책 순서로 자동 failover한다. 전부 차 있으면 제출하지 않고 알리며 "
+                 "중이면 정책 순서로 자동 failover한다. gpu= 는 대소문자·띄어쓰기·NVIDIA/RTX "
+                 "접두사·GRES 이름(예: A6000, RTX PRO 6000, rtxpro6000)을 받고, local·all 은 "
+                 "any 와 같다(스코프 밖 GPU까지 넓히려면 failover_scope='all'). "
+                 "전부 차 있으면 제출하지 않고 알리며 "
                  "queue_if_full=True면 큐 대기로 제출한다. command로 간단히 감싸거나 script로 "
                  "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
                  "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
@@ -813,6 +818,12 @@ def submit_job(
     #    읽었으므로 정책 파일이 없어도 자동 발견 결과가 캐시돼 있다.
     pol = config.get_policy()
     failover_scope = failover_scope or pol.default_scope
+    # 4-0) gpu= 표기 정규화(0.4.2): 「PRO6000」「rtxpro6000」「RTX A6000」은 정책 이름으로, 「local」「all」은
+    #      any 로. 이후 두뇌·감사·승인 캐시·로그는 전부 정규화된 이름을 쓰고(`requested_gpu` 의 뜻은 그대로다
+    #      — 감사기가 요청 방식을 이 값으로 가른다), 사람이 친 원래 표기는 `gpu_alias` 로 따로 남긴다.
+    gpu, gpu_alias, gpu_ambiguous = placement.normalize_gpu(gpu, pol)
+    alias_ev = {"gpu_alias": gpu_alias} if gpu_alias else {}
+    alias_out = {"gpu_alias": {"requested": gpu_alias, "resolved": gpu}} if gpu_alias else {}
     # 자기 제출 기억: 스냅샷에 아직 안 보이는 내 직전 제출만큼 free 를 깎은 **사본**을 두뇌에 준다.
     # (occupancy·seen_free·가용 현황 로그는 실측 그대로 — 보정 내역은 inflight_adjust 이벤트에 있다.)
     brain_nodes, inflight_demand = _inflight_nodes(t0, call_id, avail, t_snap,
@@ -822,6 +833,9 @@ def submit_job(
         failover_scope=failover_scope, queue_if_full=queue_if_full, nodes=brain_nodes,
         policy=pol,
     )
+    if plc["decision"] == "invalid" and gpu_ambiguous:
+        plc["reason"] += (f" — '{gpu}' 는 여러 타입({', '.join(gpu_ambiguous)})에 해당해 하나로 정할 수 "
+                          "없다. 그중 하나를 지정하라")
 
     # 4-1) 위험 가드는 클러스터 상태와 무관해야 한다(0.4.1). 두뇌가 배치를 못 하는 쪽(all_full·invalid·
     #      infeasible)으로 결정하면 아래에서 곧바로 반환해 render 를 거치지 않았고, 그래서 위험 스크립트가
@@ -840,12 +854,12 @@ def submit_job(
         _ev(t0, "infeasible", call_id=call_id, user=USER, path="brain",
                             requested_gpu=gpu, gpus=gpus, decision=plc["decision"],
                             reason=plc.get("reason"), excluded_nodes=excluded,
-                            job_name=job_name, dry_run=dry_run)
+                            job_name=job_name, dry_run=dry_run, **alias_ev)
         if pre is not None:
             return _guard_rejected(t0, call_id, pre, dry_run, plc=plc, occupancy=occupancy,
-                                   avail=avail, gpu=gpu, gpus=gpus, all_full=False)
+                                   avail=avail, gpu=gpu, gpus=gpus, all_full=False, extra=alias_out)
         return {"error": plc["reason"], "placement": plc, "occupancy": occupancy,
-                "availability_warnings": avail["warnings"]}
+                "availability_warnings": avail["warnings"], **alias_out}
     if plc["decision"] == "none":
         _ev(t0, "all_full", call_id=call_id, user=USER, path="brain",
                             requested_gpu=gpu, gpus=gpus, reason=plc.get("reason"),
@@ -855,13 +869,13 @@ def submit_job(
                             candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
                             seen_free=decisions.seen_free(avail),
                             excluded_detail=decisions.excluded_detail(avail),
-                            inflight_demand=inflight_demand)
+                            inflight_demand=inflight_demand, **alias_ev)
         if pre is not None:
             return _guard_rejected(t0, call_id, pre, dry_run, plc=plc, occupancy=occupancy,
-                                   avail=avail, gpu=gpu, gpus=gpus, all_full=True)
+                                   avail=avail, gpu=gpu, gpus=gpus, all_full=True, extra=alias_out)
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
                 "availability_warnings": avail["warnings"],
-                "hint": "대기하려면 queue_if_full=True로 다시 호출"}
+                "hint": "대기하려면 queue_if_full=True로 다시 호출", **alias_out}
 
     # 6) 정책 가드: 태그가 붙은 GPU 타입에 대해 특정 경로 참조를 막는다(예: 공유
     #    스토리지가 없는 원격 노드). 실행은 되는데 데이터를 못 읽는 늦은 실패를 배치에서 차단.
@@ -875,9 +889,10 @@ def submit_job(
                 _ev(t0, "guard", call_id=call_id, user=USER, path="brain",
                                     requested_gpu=gpu, gpu_type=plc.get("gpu_type"),
                                     partition=plc.get("partition"), message=guard.message, hit=hit,
-                                    job_name=job_name, dry_run=dry_run)
+                                    job_name=job_name, dry_run=dry_run, **alias_ev)
                 return {"error": (f"{plc['gpu_type']}: {guard.message} "
                                   f"(요청이 '{hit}'를 참조) — 경로를 바꾸거나 다른 GPU를 지정하세요."),
+                        **alias_out,
                         "placement": plc, "occupancy": occupancy,
                         "availability_warnings": avail["warnings"]}
 
@@ -903,7 +918,7 @@ def submit_job(
     payload.update(
         requested_gpu=gpu, gpus=gpus, placement=plc,
         failed_over=plc["failed_over"], queued=plc["queued"],
-        occupancy=occupancy, availability_warnings=avail["warnings"],
+        occupancy=occupancy, availability_warnings=avail["warnings"], **alias_out,
     )
     jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
     _ev(t0, 
@@ -920,7 +935,7 @@ def submit_job(
         seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
         inflight_demand=inflight_demand, interp_check=interp_report.get("summary"),
         interp_summary=interp.share_summary(interp_report.get("summary")),
-        **ev_extras,
+        **ev_extras, **alias_ev,
     )
     if rr.rejected:
         _ev(t0, "rejected", call_id=call_id, user=USER, path="brain",

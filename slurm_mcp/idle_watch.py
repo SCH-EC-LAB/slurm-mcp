@@ -67,7 +67,7 @@ MISSING_LIMIT = 5
 #: 본체와 어긋나면 tests/test_idle_watch.py 가 잡는다(공유본에 뭐가 나가는지는 계약이다).
 SHARED_FIELDS = (
     "ts", "event", "user", "call_id", "elapsed_ms", "path",
-    "decision", "requested_gpu", "gpus", "gpu_type", "partition", "node_hint",
+    "decision", "requested_gpu", "gpu_alias", "gpus", "gpu_type", "partition", "node_hint",
     "failed_over", "queued", "queue_if_full", "allow_failover", "failover_scope",
     "candidates", "seen_free", "excluded_nodes", "excluded_detail",
     "dry_run", "job_name", "job_id", "script_sha256", "nodes",
