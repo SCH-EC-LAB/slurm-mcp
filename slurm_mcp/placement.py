@@ -23,6 +23,8 @@ WAN 실측 11MB/s로 데이터 접근이 사실상 막혀 있어, scope='asan'(�
 """
 from __future__ import annotations
 
+import re
+
 from . import config
 from .config import Policy
 
@@ -43,6 +45,73 @@ def _is_up_state(state: str) -> bool:
 
 def _is_down_state(state: str) -> bool:
     return not _is_up_state(state)
+
+
+# ── gpu= 이름 정규화(0.4.2) ────────────────────────────────────────────────────
+# 사람(과 에이전트)은 정책 이름을 그대로 치지 않는다. 2026-09-28 판정 로그 실측: 랩원 둘이 두뇌를 거치지
+# 않는 `partition="local"` 을 1,265번 썼고, GRES 이름 `gpu="rtxpro6000"` 이 13번 들어왔다. 정책 이름과
+# 글자가 다르다는 이유만으로 거부하면 사람은 두뇌를 포기하고 partition= 으로 우회한다.
+# 그래서 **정책이 이미 아는 이름들**(타입 이름·GRES 이름·파티션)과 `any` 의 별칭을 같은 규칙으로
+# 정규화해 대조한다. 사이트 값은 여전히 정책에서만 온다 — 여기 있는 것은 GPU 이름 표기 관례뿐이다.
+
+#: 이름 사이의 구분자 — 「RTX PRO 6000」「rtx_pro_6000」「rtx-pro-6000」을 같은 이름으로 본다.
+_NAME_NOISE = re.compile(r"[\s_\-.]+")
+#: 사람이 앞에 붙여 쓰는 제조사·제품군 접두사(「NVIDIA RTX A6000」). 정책 쪽 이름에도 똑같이 적용하므로
+#: GRES 이름 `rtxpro6000` 과 사용자 입력 `PRO6000` 이 같은 키(`pro6000`)가 된다.
+_NAME_PREFIXES = ("nvidia", "rtx")
+
+
+def _name_key(s: str | None) -> str:
+    k = _NAME_NOISE.sub("", (s or "").strip().lower())
+    for pre in _NAME_PREFIXES:
+        if k.startswith(pre) and len(k) > len(pre):
+            k = k[len(pre):]
+    return k
+
+
+def any_aliases(policy: Policy) -> list[str]:
+    """`any` 와 같은 뜻으로 받는 이름 — 예약 스코프 `all` 과 `any` 가 큐에 거는 파티션(`any_partition`).
+
+    🔴 `all` 은 **후보를 넓히지 않는다**. Slurm 의 `all` 파티션에는 스코프 밖 노드(WAN 너머 등)가
+    들어 있을 수 있지만, 그 노드까지 쓰려면 지금처럼 `failover_scope='all'` 을 명시해야 한다 —
+    파티션 이름 한 단어에 끌려 원격 노드로 가지 않게.
+    """
+    out = [config.SCOPE_ALL]
+    if policy.any_partition and policy.any_partition not in out:
+        out.append(policy.any_partition)
+    return out
+
+
+def normalize_gpu(gpu: str, policy: Policy | None = None) -> tuple[str, str | None, list[str]]:
+    """사람이 칠 만한 GPU 이름 → 정책 이름 또는 `any`.
+
+    반환 `(이름, 별칭으로_받은_원래_입력 | None, 모호할_때의_후보들)`.
+    - 정책 이름(정확히 일치)이나 `any` 는 그대로, 원래 입력 None.
+    - 대소문자·구분자·「NVIDIA」「RTX」 접두사를 걷어 낸 키로 ① 타입 이름 ② `any` 별칭(`all`·
+      `any_partition`) ③ GRES 이름·파티션 순으로 대조한다. 앞 단계가 이긴다(타입 이름이 GRES 이름보다 우선).
+    - 한 키가 서로 다른 타입 둘 이상에 걸리면(예: 두 타입이 파티션 하나를 같이 쓰는데 그게 any 파티션이
+      아닐 때) 추측하지 않는다 — 입력을 그대로 돌려주고 후보를 알린다(decide 가 invalid 로 처리).
+    - 못 찾으면 입력을 그대로 돌려준다(decide 가 아는 이름 목록과 함께 invalid 로 처리).
+    """
+    p = policy or config.get_policy()
+    raw = gpu if isinstance(gpu, str) else str(gpu)
+    if raw == "any" or p.get(raw) is not None:
+        return raw, None, []
+    key = _name_key(raw)
+    if not key:
+        return raw, None, []
+    by_name = sorted({t.name for t in p.gpu_types if _name_key(t.name) == key})
+    if len(by_name) == 1:
+        return by_name[0], raw, []
+    if len(by_name) > 1:
+        return raw, None, by_name
+    if key == "any" or key in {_name_key(a) for a in any_aliases(p)}:
+        return "any", raw, []
+    hits = sorted({t.name for t in p.gpu_types
+                   for s in (t.gres_type, t.partition) if _name_key(s) == key})
+    if len(hits) == 1:
+        return hits[0], raw, []
+    return raw, None, hits
 
 
 def resolve_candidates(
@@ -173,9 +242,12 @@ def decide(
     if not known_gpu or not p.has_scope(failover_scope) or gpus < 1:
         bad: list[str] = []
         if not known_gpu:
-            known = ", ".join(p.names) if p.names else "(정책이 비어 있음)"
-            bad.append(f"알 수 없는 gpu='{gpu}' — 아는 이름: {known}"
-                       + ("" if p.names else f". {POLICY_HINT}"))
+            if p.names:
+                known = ", ".join(p.names + [f"any(={'·'.join(any_aliases(p))})"])
+                bad.append(f"알 수 없는 gpu='{gpu}' — 아는 이름: {known}"
+                           " (대소문자·띄어쓰기·NVIDIA/RTX 접두사·GRES 이름도 받는다)")
+            else:
+                bad.append(f"알 수 없는 gpu='{gpu}' — 아는 이름: (정책이 비어 있음). {POLICY_HINT}")
         if not p.has_scope(failover_scope):
             bad.append(f"알 수 없는 failover_scope='{failover_scope}'")
         if gpus < 1:
