@@ -122,6 +122,21 @@ _CVD_SET = re.compile(r"(?<![\$\{\w])CUDA_VISIBLE_DEVICES\s*=")
 # prolog/epilog에 rm 이 들어가는 위험(잡 훅에서 파괴)
 _PROLOG_RM = re.compile(r"#SBATCH\s+--(?:prolog|epilog)=[^\n]*\brm\b", re.IGNORECASE)
 
+#: 따옴표로 경로를 감싸면 위 패턴이 경로를 못 알아봤다(2026-09-29 실측, 0.4.2: `rm -rf '/'`·`rm -rf "/"`·
+#: `rm -rf '/data'` 가 거부 없이 통과했다). 셸은 따옴표·역슬래시를 떼고 **같은 인자**를 받으므로 검사도 그렇게
+#: 뗀 사본을 하나 더 본다 — 원문과 사본 중 하나라도 걸리면 거부한다(따옴표 유무로 판정이 갈리지 않게).
+#: 사본은 검사에만 쓰고 제출하는 스크립트는 원문 그대로다.
+_BRACE_VAR = re.compile(r"\$\{(\w+)\}")
+_BACKSLASH = re.compile(r"\\(.)")
+
+
+def shell_unquoted(text: str) -> str:
+    """검사용 사본 — `$'…'`·`'…'`·`"…"` 의 따옴표와 역슬래시 이스케이프를 떼고 `${VAR}` 를 `$VAR` 로 바꾼다."""
+    t = text.replace("$'", "'").replace('$"', '"')
+    t = _BACKSLASH.sub(r"\1", t)
+    t = t.replace("'", "").replace('"', "")
+    return _BRACE_VAR.sub(r"$\1", t)
+
 
 def _under(path: str, root: str) -> bool:
     try:
@@ -584,12 +599,14 @@ def render(spec: SubmitSpec, home: str) -> RenderResult:
         directives["idle_reclaim"] = f"{spec.idle_reclaim.action}:{spec.idle_reclaim.minutes}m"
 
     # blast-radius 스캔(스크립트 전체 대상) — 주입한 감시자 줄도 이 스캔을 지난다.
+    # 원문과 따옴표를 뗀 사본을 둘 다 본다(0.4.3, `shell_unquoted`).
+    scan = (script, shell_unquoted(script))
     for pat, msg in _DESTRUCTIVE:
-        if pat.search(script):
+        if any(pat.search(t) for t in scan):
             violations.append(Violation("reject", f"파괴적 명령 패턴 감지: {msg}"))
-    if _PROLOG_RM.search(script):
+    if any(_PROLOG_RM.search(t) for t in scan):
         violations.append(Violation("reject", "prolog/epilog 훅에서 rm 사용(잡 훅 파괴 위험)"))
-    if _CVD_SET.search(script):
+    if any(_CVD_SET.search(t) for t in scan):
         violations.append(Violation(
             "reject",
             "CUDA_VISIBLE_DEVICES 를 직접 설정하고 있습니다. Slurm 이 GRES 로 배정한 값을 "
