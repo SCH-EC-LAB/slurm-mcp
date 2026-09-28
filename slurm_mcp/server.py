@@ -28,7 +28,7 @@ import uuid
 
 from fastmcp import FastMCP
 
-from . import config, availability, decisions, parse, placement, submit
+from . import config, availability, decisions, inflight, parse, placement, submit
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -208,6 +208,70 @@ def _extras_fields(dependency, array, script_path, script_args) -> dict:
     """placement/submitted 이벤트에 얹는 확장 필드(안 쓰면 None)."""
     return {"dependency": dependency, "array": array, "script_path": script_path,
             "n_script_args": len(script_args) if script_args else None}
+
+
+# ── 자기 제출 기억(in-flight ledger) ──────────────────────────────────────────
+# 연달아 낸 잡의 앞 잡이 아직 가용 현황에 안 보이면 두뇌가 뒤 잡을 같은 카드로 보낸다
+# (`inflight.py` 설명). 성공한 제출을 장부에 남기고, 두뇌 경로는 결정 직전에 그만큼 free 를
+# 깎는다. 이 경로의 어떤 실패도 제출을 막지 않는다(보정 없이 원래 스냅샷으로 결정한다).
+
+def _inflight_nodes(t0: float, call_id: str, avail: dict, fallback_ts: float, *,
+                    job_name, dry_run) -> tuple[list, dict | None]:
+    """→ (두뇌에 넘길 노드, inflight_demand 또는 None). 보정했으면 `avail["warnings"]` 에 한 줄."""
+    nodes = avail["nodes"]
+    try:
+        now = _time.time()
+        entries = inflight.load(now)
+        if not entries:
+            return nodes, None
+        rows = inflight.query_squeue(USER, [e["job_id"] for e in entries], runner=run)
+        # 스냅샷 수집 시각. collect() 가 싣지만, 없으면(가짜·옛 판) 수집 직전에 잰 값을 쓴다.
+        snap = avail.get("collected_at") or fallback_ts
+        ttl = inflight.ttl_s()
+        demand = inflight.pending_demand(entries, rows, snap, now, ttl)
+        if not demand:
+            return nodes, None
+        adjusted, adjustments = inflight.adjust_nodes(
+            nodes, demand, inflight.node_hints(entries, rows, snap, now, ttl))
+        _ev(t0, "inflight_adjust", call_id=call_id, user=USER, path="brain",
+            n_entries=len(entries), demand=demand, adjustments=adjustments,
+            squeue_ok=rows is not None, job_name=job_name, dry_run=dry_run)
+        if adjustments:
+            detail = ", ".join(f"{a['node']}({a['gpu_type']}) {a['before']}→{a['after']}"
+                               for a in adjustments)
+            why = "" if rows is not None else " — squeue 조회 실패라 장부의 항목을 전부 반영"
+            # 새 리스트로 바꿔 끼운다(collect 결과의 리스트를 제자리에서 늘리지 않는다).
+            avail["warnings"] = list(avail.get("warnings") or []) + [
+                f"직전 제출 중 아직 가용 현황에 안 보이는 GPU {sum(demand.values())}장을 반영해 "
+                f"여유를 보정했습니다: {detail}{why}"]
+        return adjusted, demand
+    except Exception:  # noqa: BLE001 — 보정이 제출 경로를 깨면 안 된다
+        return nodes, None
+
+
+def _inflight_record(rr: submit.RenderResult, job_id, call_id: str, gpus: int, *,
+                     gpu_type=None, partition=None, node_hint=None, pol=None) -> None:
+    """성공한 실제 제출을 장부에 남긴다. dry_run·실패한 sbatch 에서는 **부르지 않는다**.
+
+    스크립트가 적은 `--partition`·`--gres` 가 배치 결정을 이기므로(`submit.render`) 실제로 나간
+    값(`rr.directives`)으로 남긴다. 파티션이 결정과 다르거나 결정이 타입을 모르면(이스케이프 경로)
+    정책에서 파티션 → 타입을 되짚고, 한 타입으로 안 떨어지면(`local` 처럼 여러 타입을 묶은
+    파티션) 남기지 않는다 — 어느 타입의 수요인지 모르면 깎을 곳도 모른다.
+    """
+    try:
+        part = rr.directives.get("partition") or partition
+        counts = parse.parse_gpu_gres(rr.directives.get("gres") or "")
+        n = sum(counts.values()) if counts else gpus
+        if part != partition or not gpu_type:
+            p = pol if pol is not None else config.known_policy()
+            types = [t.name for t in (p.gpu_types if p is not None else ()) if t.partition == part]
+            gpu_type = types[0] if len(types) == 1 else None
+            if part != partition:
+                node_hint = None
+        inflight.record(job_id=job_id, gpu_type=gpu_type, partition=part, gpus=n,
+                        node_hint=node_hint, call_id=call_id)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # ── 유휴 반납(idle reclaim) ───────────────────────────────────────────────────
@@ -610,6 +674,7 @@ def submit_job(
         _run_sbatch(payload, rr)
         if payload.get("submitted"):
             jid = payload["job_id"]
+            _inflight_record(rr, jid, call_id, gpus, partition=partition)
             _ev(t0, "submitted", call_id=call_id, user=USER, path="escape",
                                 job_id=str(jid), job_name=jn, partition=partition,
                                 decision="escape", failed_over=False, script_sha256=sha, dry_run=dry_run,
@@ -628,6 +693,7 @@ def submit_job(
         return {"error": "배치 경로는 GPU 잡 전용(gpus>=1). CPU-only는 partition= 지정으로 우회하세요."}
 
     # 3) 실제 가용 현황 수집.
+    t_snap = _time.time()   # collect() 가 수집 시각(collected_at)을 안 실었을 때의 기준
     try:
         avail = availability.collect()
     except SlurmUnavailable as e:
@@ -642,9 +708,13 @@ def submit_job(
     #    읽었으므로 정책 파일이 없어도 자동 발견 결과가 캐시돼 있다.
     pol = config.get_policy()
     failover_scope = failover_scope or pol.default_scope
+    # 자기 제출 기억: 스냅샷에 아직 안 보이는 내 직전 제출만큼 free 를 깎은 **사본**을 두뇌에 준다.
+    # (occupancy·seen_free·가용 현황 로그는 실측 그대로 — 보정 내역은 inflight_adjust 이벤트에 있다.)
+    brain_nodes, inflight_demand = _inflight_nodes(t0, call_id, avail, t_snap,
+                                                   job_name=job_name, dry_run=dry_run)
     plc = placement.decide(
         gpu=gpu, gpus=gpus, allow_failover=allow_failover,
-        failover_scope=failover_scope, queue_if_full=queue_if_full, nodes=avail["nodes"],
+        failover_scope=failover_scope, queue_if_full=queue_if_full, nodes=brain_nodes,
         policy=pol,
     )
 
@@ -664,7 +734,8 @@ def submit_job(
                             failover_scope=failover_scope, allow_failover=allow_failover,
                             candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
                             seen_free=decisions.seen_free(avail),
-                            excluded_detail=decisions.excluded_detail(avail))
+                            excluded_detail=decisions.excluded_detail(avail),
+                            inflight_demand=inflight_demand)
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출"}
@@ -719,6 +790,7 @@ def submit_job(
         failover_scope=failover_scope, allow_failover=allow_failover,
         candidates=_candidates_for_audit(gpu, allow_failover, failover_scope, pol),
         seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
+        inflight_demand=inflight_demand,
         **ev_extras,
     )
     if rr.rejected:
@@ -756,6 +828,8 @@ def submit_job(
     if payload.get("submitted"):
         _PLACEMENT_CACHE.pop(key, None)   # 승인 재사용 방지
         jid = payload["job_id"]
+        _inflight_record(rr, jid, call_id, gpus, gpu_type=plc.get("gpu_type"),
+                         partition=plc["partition"], node_hint=plc.get("node_hint"), pol=pol)
         _ev(t0, "submitted", call_id=call_id, user=USER, path="brain",
                             job_id=str(jid), job_name=jn, partition=plc["partition"],
                             decision=plc["decision"], failed_over=plc["failed_over"],

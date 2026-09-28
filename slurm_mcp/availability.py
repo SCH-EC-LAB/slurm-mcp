@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -212,7 +213,12 @@ def collect() -> dict:
 
     SlurmUnavailable(바이너리 없음/타임아웃)은 여기서 잡지 않고 상위(server)로
     전파한다 — 그쪽이 사용자향 에러 포맷(_err)을 책임진다.
+
+    결과에 `collected_at`(epoch 초)을 싣는다 — sinfo 를 부르기 **직전** 시각이라, 그 뒤에 들어간
+    제출은 이 스냅샷에 없을 수 있다. 이 결과는 **캐시하지 않는다**(호출마다 sinfo·agent 를 새로
+    읽는다). in-flight 장부(`inflight.pending_demand` 규칙 (b))가 이 시각을 기준으로 삼는다.
     """
+    collected_at = time.time()
     r = run("sinfo", ["-N", "-h", "-O", parse.SINFO_GRES_FMT])
     if not r.ok:
         return {"error": r.stderr.strip() or f"sinfo rc={r.rc}"}
@@ -230,6 +236,7 @@ def collect() -> dict:
 
     allow_slurm_only = os.environ.get("SLURM_MCP_ALLOW_SLURM_ONLY") == "1"
     result = merge_free(rows, agents, allow_slurm_only=allow_slurm_only)
+    result["collected_at"] = collected_at
     # 판정 영속화(정량지표 ③(c)): 노드 루프 밖에서 병합 판정 1건당 1줄. merge_free가
     # 아니라 여기에 다는 이유 — merge_free는 순수 함수 계약이고, 실제 "게이트 발동"
     # (gpu_availability 조회·submit_job 배치)은 전부 collect를 지난다. fail-silent라

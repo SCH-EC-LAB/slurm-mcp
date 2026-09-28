@@ -57,6 +57,21 @@ def _isolate_decisions_log(monkeypatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_inflight_ledger(monkeypatch, tmp_path):
+    """in-flight 장부(`inflight.py`)를 테스트마다 임시 파일로 격리한다.
+
+    🔴 격리하지 않으면 제출 테스트가 **실제 장부** `~/.cache/slurm-mcp/inflight.jsonl` 에 가짜
+    job_id 를 남긴다. 배포 호스트에서 테스트를 돌리면 그 뒤 TTL(180초) 동안 같은 계정의 실제
+    서버가 그 항목을 「방금 낸 내 잡」으로 읽어 배치를 틀어 버린다(판정 로그 오염 2026-09-08 과
+    같은 종류). 테스트끼리도 서로의 제출을 보면 안 된다 — 한 테스트의 제출이 다음 테스트의
+    배치를 바꾼다.
+    """
+    monkeypatch.setenv("SLURM_MCP_INFLIGHT_PATH", str(tmp_path / "inflight" / "inflight.jsonl"))
+    monkeypatch.delenv("SLURM_MCP_INFLIGHT", raising=False)
+    monkeypatch.delenv("SLURM_MCP_INFLIGHT_TTL_S", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_process_policy(monkeypatch, tmp_path):
     """프로세스 캐시 정책이 테스트 간에 새지 않게 한다.
 

@@ -268,9 +268,17 @@ def log_event(event: str, **fields) -> None:
     """`submit_job` 계열 이벤트 한 건. `log_decision` 과 같은 파일·같은 불변식(절대 fail-silent).
 
     이벤트: placement / rejected / guard / all_full / infeasible / placement_changed /
-    submitted / submit_failed. 공통 필드 `call_id`(호출 단위 조인 키)·`user`·`path`(brain|escape).
-    `placement` 는 결정을, 나머지는 그 결정의 결과를 남긴다. 실험 메타(팔·과제·상태)는 여기 없다 —
-    `job_name` 접두사로 런처가 인코딩한다(MCP 는 실험을 모른다).
+    submitted / submit_failed / inflight_adjust. 공통 필드 `call_id`(호출 단위 조인 키)·`user`·
+    `path`(brain|escape). `placement` 는 결정을, 나머지는 그 결정의 결과를 남긴다. 실험 메타(팔·과제·
+    상태)는 여기 없다 — `job_name` 접두사로 런처가 인코딩한다(MCP 는 실험을 모른다).
+
+    - `inflight_adjust` — 두뇌 경로가 결정 **직전에** 남긴다(같은 `call_id`). 가용 현황에 아직 안
+      보이는 내 직전 제출(`inflight.py`) 때문에 free 를 깎았다: `n_entries`(TTL 안 장부 항목 수)·
+      `demand`({gpu_type: 장수})·`adjustments`([{node, gpu_type, before, after}])·`squeue_ok`
+      (False 면 squeue 를 못 물어 장부를 전부 셌다). 수요가 없으면 남기지 않는다. `placement`·
+      `all_full` 에는 같은 수요가 `inflight_demand` 로 실린다(없으면 None). `seen_free` 는 보정
+      **전** 실측이다 — 두뇌가 실제로 본 노드별 free 는 `seen_free.by_node` 에 `adjustments` 의
+      `after` 를 덮어쓴 값이다.
     """
     try:
         log_decision(event, dict(fields))

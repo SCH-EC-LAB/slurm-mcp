@@ -261,3 +261,6 @@ claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
 | `SLURM_MCP_ALLOW_SLURM_ONLY` | (미설정=fail-closed) | `1`이면 agent 무응답/nvml 실패 노드를 Slurm 정보만으로 판정(SSH 점유 교차확인 포기) |
 | `SLURM_MCP_DECISIONS` | (미설정=켜짐) | `0`이면 판정 로그(`decisions.jsonl`) 기록 끔 |
 | `SLURM_MCP_DECISIONS_DIR` | `~/.slurm-mcp` | 판정 로그 디렉토리 재정의(주로 테스트용) |
+| `SLURM_MCP_INFLIGHT` | (미설정=켜짐) | `0`이면 자기 제출 기억(in-flight 장부) 끔 — 연달아 낸 잡이 아직 가용 현황에 안 보여도 보정하지 않는다 |
+| `SLURM_MCP_INFLIGHT_PATH` | `~/.cache/slurm-mcp/inflight.jsonl` | 장부 경로. 같은 계정의 여러 세션이 flock 으로 함께 쓴다 |
+| `SLURM_MCP_INFLIGHT_TTL_S` | `180` | 장부 항목 수명(초). 이보다 오래된 제출은 보정에 쓰지 않는다 |
