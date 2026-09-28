@@ -560,3 +560,30 @@ def check_script(script: str, home: str, target_nodes, *, skip_reason: str | Non
         _log.warning("인터프리터 확인 실패(경고 없이 계속)", exc_info=True)
         summary["skipped"] = "error"
     return {"warnings": warnings, "summary": summary}
+
+
+def _names(value) -> list[str]:
+    """노드 이름만(정렬). 경로처럼 보이는 것(`/` 포함)은 어떤 경우에도 내보내지 않는다."""
+    return sorted(n for n in (value or ()) if isinstance(n, str) and "/" not in n)
+
+
+def share_summary(summary) -> dict | None:
+    """공유 사본에 싣는 `interp_summary` — 경로 없이 개수·노드 이름·건너뛴 사유(열거값)만(순수).
+
+    원본 요약(`check_script` 의 summary)에는 사용자가 친 venv 경로와 따라간 링크 경로가 들어 있어
+    남의 계정이 읽는 공유본에 못 싣는다. 사이트가 「몇 건이, 어느 노드에서 걸렸나」는 셀 수 있게 이것만
+    싣는다. 확인이 꺼져 있으면(summary None) None.
+    """
+    if not isinstance(summary, dict):
+        return None
+    skipped = summary.get("skipped")
+    return {
+        "n_candidates": len(summary.get("candidates") or ()),
+        "n_node_local": len(summary.get("node_local") or ()),
+        "n_shared_missing": len(summary.get("shared_missing") or ()),
+        "n_shared_not_executable": len(summary.get("shared_not_executable") or ()),
+        "missing_nodes": _names(summary.get("missing")),
+        "not_executable_nodes": _names(summary.get("not_executable")),
+        "unknown_nodes": _names(summary.get("unknown")),
+        "skipped": skipped if isinstance(skipped, str) and "/" not in skipped else None,
+    }

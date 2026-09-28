@@ -730,7 +730,9 @@ def submit_job(
             gpus=gpus, decision="escape", gpu_type=None, partition=partition, node_hint=None,
             failed_over=False, queued=False, excluded_nodes=[], reason="partition 명시 — 두뇌 우회",
             job_name=jn, dry_run=dry_run, script_sha256=sha,
-            interp_check=interp_report.get("summary"), **ev_extras,
+            # interp_check 는 개인 로그 전용(경로가 들어 있다), interp_summary 는 공유본용(경로 없음).
+            interp_check=interp_report.get("summary"),
+            interp_summary=interp.share_summary(interp_report.get("summary")), **ev_extras,
         )
         if rr.rejected:
             _ev(t0, "rejected", call_id=call_id, user=USER, path="escape",
@@ -867,6 +869,7 @@ def submit_job(
         candidates=candidates,
         seen_free=decisions.seen_free(avail), excluded_detail=decisions.excluded_detail(avail),
         inflight_demand=inflight_demand, interp_check=interp_report.get("summary"),
+        interp_summary=interp.share_summary(interp_report.get("summary")),
         **ev_extras,
     )
     if rr.rejected:
