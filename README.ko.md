@@ -210,6 +210,39 @@ python3 -m venv .venv
 ./.venv/bin/ruff check slurm_mcp tests
 ```
 
+## 공용 설치(권장)
+
+계정마다 홈에 venv 를 두면 판이 계정 수만큼 흩어지고, 누가 언제 갱신했는지 아무도 모른다. control 에
+**공용 venv 하나**(`/opt/slurm-mcp/venv`, 소유자 = 관리자 계정)를 두고 모든 계정이 같은 명령으로
+등록한다. 서버는 여전히 **각자의 신원**으로 돈다(그 계정의 ssh 가 띄운다) — 함께 쓰는 것은 코드뿐이고,
+판정 로그·장부는 각자 홈에 남는다.
+
+등록(계정마다 한 번, `-t`/`-tt` 금지):
+```bash
+claude mcp add slurm -- ssh <계정>@control -- /opt/slurm-mcp/venv/bin/python -m slurm_mcp
+```
+
+설치·갱신(control, **관리자 계정** — root 로 돌리면 스크립트가 거부한다):
+```bash
+# 처음 한 번만(sudo 는 이 한 줄뿐 — 스크립트가 필요하면 이 명령을 출력하고 exit 3 으로 멈춘다)
+sudo install -d -o <관리자> -g <관리자> -m 755 /opt/slurm-mcp
+# 판을 올린 커밋에서 wheel 을 만들고 설치한다(이후 갱신도 같은 두 줄)
+python3 -m pip wheel --no-deps -w dist .
+scripts/install_shared_venv.sh --wheel dist/slurm_mcp_server-<판>-py3-none-any.whl [--constraints constraints.txt]
+```
+
+갱신은 **제자리**다 — venv 는 그대로 두고 같은 자리의 패키지 파일만 바꾼다(`pip install
+--force-reinstall --no-deps`, 의존성은 `--constraints` 를 지켜 따로 설치). 새 venv 로 바꿔 끼우면 돌던
+세션이 옛 디렉토리를 보며 아무것도 모르기 때문이다. 제자리로 바꾸면 이미 돌고 있던 세션의 **모든 도구
+응답** `notices` 에 `stale_server`(「디스크에서 <새 판>으로 갱신됐지만 이 세션은 <옛 판>」)가 실리고,
+Claude Code 세션을 재시작하면 새 판이 적용된다.
+
+스크립트는 끝 상태를 검증하고 어긋나면 0 이 아닌 코드로 끝난다 — 설치된 `__version__`·dist-info 판·
+소스 지문(`src_sha`, `*.py` 이름순 sha256 앞 16자리)이 wheel 과 같은지, 트리와 그 위 디렉토리를 다른
+계정이 읽고 지나갈 수 있는지(1 = 검증 실패·설치 실패, 2 = 사용법, 3 = sudo 한 줄 필요). 기존 venv 가
+`--python`(기본 `/usr/bin/python3.10`)과 다른 판으로 만들어졌으면 멈춘다 — 지우고 다시 만드는 건
+사람이 한다.
+
 ## 배포 (control 노드 = 유일 submit host)
 
 control은 slurmctld·NFS 홈 서버이고 native `squeue/sbatch`가 있는 유일한 곳이다.

@@ -70,6 +70,34 @@ claude mcp add slurm -- ssh you@submit-host -- slurm-mcp
 > ⚠️ Do **not** use `ssh -t`/`-tt`. A PTY corrupts the JSON-RPC stream this server speaks over
 > stdio. The connection must stay a clean pipe — that is also what keeps your identity intact.
 
+### Shared install (recommended for a group)
+
+One venv per home directory means as many versions as accounts, and nobody knows who upgraded
+what. Keep a single venv on the submit host instead, owned by a maintainer account, and register it
+the same way for everyone:
+
+```bash
+claude mcp add slurm -- ssh <account>@submit-host -- /opt/slurm-mcp/venv/bin/python -m slurm_mcp
+```
+
+The server still runs as each user — their own ssh session starts it; only the code is shared.
+
+```bash
+# once, as root (the only sudo; the script prints this line and exits 3 when it is needed)
+sudo install -d -o <maintainer> -g <maintainer> -m 755 /opt/slurm-mcp
+# install or upgrade, as the maintainer (the script refuses to run as root)
+python3 -m pip wheel --no-deps -w dist .
+scripts/install_shared_venv.sh --wheel dist/slurm_mcp_server-<version>-py3-none-any.whl [--constraints c.txt]
+```
+
+Upgrades happen **in place** (`pip install --force-reinstall --no-deps` into the same venv, with
+dependencies installed separately under `--constraints`), so sessions that are already running notice:
+every tool response they return carries a `stale_server` entry in `notices` until the user restarts
+the session. The script verifies the end state and exits non-zero on any mismatch — the installed
+`__version__`, the dist-info version and the source fingerprint must equal the wheel's, and the tree
+and its parent directories must be readable by other accounts (1 = mismatch or failed install,
+2 = usage, 3 = needs the one-time sudo).
+
 ## Configure (optional)
 
 With no configuration the server discovers GPU types, partitions and GRES names from `sinfo`.
