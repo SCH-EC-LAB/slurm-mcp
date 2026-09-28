@@ -264,3 +264,4 @@ claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
 | `SLURM_MCP_INFLIGHT` | (미설정=켜짐) | `0`이면 자기 제출 기억(in-flight 장부) 끔 — 연달아 낸 잡이 아직 가용 현황에 안 보여도 보정하지 않는다 |
 | `SLURM_MCP_INFLIGHT_PATH` | `~/.cache/slurm-mcp/inflight.jsonl` | 장부 경로. 같은 계정의 여러 세션이 flock 으로 함께 쓴다 |
 | `SLURM_MCP_INFLIGHT_TTL_S` | `180` | 장부 항목 수명(초). 이보다 오래된 제출은 보정에 쓰지 않는다 |
+| `SLURM_MCP_STALE_CHECK_S` | `60` | 디스크의 패키지가 이 세션의 기동 판과 달라졌는지 다시 보는 간격(초). 달라졌으면 재시작 전까지 모든 응답 `notices` 에 `stale_server` |

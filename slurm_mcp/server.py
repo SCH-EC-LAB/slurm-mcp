@@ -28,7 +28,7 @@ import uuid
 
 from fastmcp import FastMCP
 
-from . import config, availability, decisions, inflight, parse, placement, submit
+from . import config, availability, decisions, inflight, parse, placement, staleness, submit
 from .limits import RateLimited, SessionLimiter
 from .slurmcmd import SlurmUnavailable, run
 
@@ -347,7 +347,12 @@ def _notices() -> list:
 def _with_notices(payload):
     try:
         if isinstance(payload, dict):
+            # 버전 불일치(staleness)는 마커가 없다 — 재시작할 때까지 **매 응답**에 맨 앞으로 싣는다.
+            # 감시자 알림보다 먼저 구한다: 이쪽이 실패해도 감시자 알림(마커가 이미 밀린다)은 나가야 한다.
+            stale = staleness.notice()
             fresh = _notices()
+            if stale is not None:
+                fresh = [stale] + fresh
             if fresh:
                 payload["notices"] = fresh
     except Exception:  # noqa: BLE001
@@ -356,7 +361,8 @@ def _with_notices(payload):
 
 
 def _notify(fn):
-    """도구 응답에 미확인 감시자 알림을 얹는다(비어 있으면 키 자체를 넣지 않는다)."""
+    """도구 응답에 알림을 얹는다 — 미확인 감시자 알림(한 번)·버전 불일치(재시작 전까지 매번).
+    비어 있으면 키 자체를 넣지 않는다. **모든 도구**가 이 경로를 지난다."""
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         return _with_notices(fn(*args, **kwargs))
@@ -459,6 +465,7 @@ def get_queue(user: str | None = None, partition: str | None = None, mine: bool 
     description=("GPU 타입별/노드별 실제 가용(free) 현황. Slurm GresUsed와 각 노드 "
                  "nvidia-smi agent(:7777)를 교차확인해 SSH 직접점유까지 반영한다."),
 )
+@_notify
 def gpu_availability(scope: str = "all") -> dict:
     """GPU 가용 현황을 조회한다.
 
@@ -525,6 +532,7 @@ def get_job_status(job_id: str) -> dict:
 
 
 @mcp.tool(annotations=READ, description="본인 잡의 stdout/stderr 로그 마지막 N줄을 조회한다(실패 원인 진단용). 본인 로그만 접근.")
+@_notify
 def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict:
     jid = str(job_id).strip()
     path = None
@@ -852,6 +860,7 @@ def submit_job(
     annotations=WRITE, meta=CONFIRM,
     description="본인 소유 잡을 취소한다(scancel). 다른 사용자 잡은 거부된다.",
 )
+@_notify
 def cancel_job(job_id: str) -> dict:
     jid = str(job_id).strip()
     # 소유권 확인(혼동된 대리인 방지): scontrol UserId 가 호출자여야 함.
