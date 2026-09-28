@@ -717,9 +717,12 @@ def submit_job(
         payload = _base_payload(rr, dry_run)
         payload["warnings"] += idle_warnings
         _idle_payload(payload, spec)
-        # 인터프리터 확인: 이 경로는 가용 현황을 수집하지 않아 파티션에 어느 노드가 있는지 모른다 —
-        # 노드 probe 는 건너뛰고(요약 skipped) control 이 직접 보는 공유 경로 확인만 한다.
-        interp_report = _interp_check(rr, [], skip_reason="escape_no_partition_nodes")
+        # 인터프리터 확인: 이 경로는 가용 현황을 수집하지 않으므로 파티션 소속 노드는 sinfo 로 따로
+        # 얻는다 — 노드에 물을 경로가 있을 때만 한 번(60초 캐시). 스크립트의 --partition 이 이기므로
+        # 실제로 나갈 값으로 묻는다. sinfo 가 실패하면 노드 확인만 건너뛴다(요약 skipped=sinfo_failed).
+        eff_partition = rr.directives.get("partition") or partition
+        interp_report = _interp_check(
+            rr, lambda: interp.partition_nodes(eff_partition, runner=run))
         _interp_apply(payload, interp_report)
         jn, sha = _effective_job_name(rr, spec), _script_sha(rr)
         _ev(t0, 

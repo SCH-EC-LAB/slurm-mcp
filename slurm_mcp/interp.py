@@ -22,6 +22,10 @@
 이 확인은 **제출을 막지 않는다.** 경고를 응답에 싣고 판정 로그 `placement` 이벤트에 `interp_check`
 요약을 남길 뿐이다. 노드는 병렬로 묻고 전체 대기를 타임아웃 한 번 남짓으로 묶는다.
 
+**어느 노드에 묻나.** 두뇌 경로는 가용 현황 스냅샷에서 고른다(서버 몫). 이스케이프 경로(`partition=`)는
+스냅샷이 없어 `partition_nodes()` 가 `sinfo -h -N -p <파티션> -o %N` 로 그 파티션(들)의 노드를 얻는다 —
+노드에 물을 경로가 있을 때만 한 번, 60초 캐시.
+
 probe 계약: `GET <probe>/interpreters?path=<abs>&path=<abs>...`(한 번에 최대 16개, 선택적
 `Authorization: Bearer <token>`) → `{"ok": true, "host_view": bool, "node": str,
 "interpreters": [{"path", "real", "executable"}...], "checks": [{"path"(보낸 그대로), "normalized",
@@ -49,6 +53,8 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, wait
 from urllib.request import Request, urlopen
 
+from .slurmcmd import run
+
 _log = logging.getLogger(__name__)
 
 SWITCH_ENV = "SLURM_MCP_INTERP_CHECK"
@@ -69,6 +75,10 @@ MAX_PATHS_PER_REQUEST = 16
 MAX_NODES = 4
 MAX_HOPS = 40
 MAX_BODY = 1 << 20
+#: 이스케이프 경로의 파티션 → 노드 결과 캐시(초). 파티션 구성은 몇 분 사이에 바뀌지 않는다.
+PARTITION_TTL_S = 60.0
+#: 그 sinfo 의 타임아웃(초) — slurm 명령 기본(30초)보다 짧게. 확인 하나 때문에 제출이 오래 멈추면 안 된다.
+PARTITION_TIMEOUT_S = 5.0
 
 #: shebang 인터프리터 중 확인하지 않는 셸 — 렌더러가 모든 스크립트에 `#!/bin/bash` 를 넣으므로
 #: 이걸 물으면 제출마다 probe 왕복만 늘고 얻는 게 없다.
@@ -285,6 +295,7 @@ def resolve_on_control(path: str, shared_prefixes=None) -> dict:
 _CACHE: dict[tuple[str, str], tuple[float, dict]] = {}   # (url, 경로) → (만료, check)
 _INTERPS: dict[str, tuple[float, list]] = {}              # url → (만료, interpreters)
 _DOWN: dict[str, tuple[float, str]] = {}                  # url → (만료, 사유)
+_PARTITIONS: dict[tuple, tuple[float, list]] = {}         # (파티션…) → (만료, 노드)
 _LOCK = threading.Lock()
 
 
@@ -293,6 +304,46 @@ def clear_cache() -> None:
         _CACHE.clear()
         _INTERPS.clear()
         _DOWN.clear()
+        _PARTITIONS.clear()
+
+
+def partition_nodes(partition, *, runner=None, now: float | None = None) -> tuple[list[str], str | None]:
+    """이스케이프 경로에서 잡이 뜰 수 있는 노드 = 그 파티션(들)의 노드 → (노드 목록, 비었을 때 사유).
+
+    `partition` 은 sbatch 처럼 콤마로 여럿일 수 있다 — 합집합, 중복 없이. `sinfo -h -N -p <…> -o %N`
+    한 번(짧은 타임아웃)이고 **성공한 결과만** 60초 캐시한다. `runner` 는 `slurmcmd.run` 과 같은 모양
+    (서버가 자기 `run` 을 넘긴다 — 서버 테스트의 가짜가 그대로 먹게). 예외를 올리지 않는다.
+    사유: `sinfo_failed`(바이너리 없음·타임아웃·rc≠0) · `no_partition_nodes`(성공했는데 노드가 없다 —
+    없는 파티션 이름 등) · `no_partition`(빈 값).
+    """
+    parts: list[str] = []
+    for p in str(partition or "").split(","):
+        p = p.strip()
+        if p and p not in parts:
+            parts.append(p)
+    if not parts:
+        return [], "no_partition"
+    key = tuple(sorted(parts))
+    now = time.monotonic() if now is None else float(now)
+    with _LOCK:
+        hit = _PARTITIONS.get(key)
+    if hit and hit[0] > now:
+        return list(hit[1]), (None if hit[1] else "no_partition_nodes")
+    try:
+        r = (runner or run)("sinfo", ["-h", "-N", "-p", ",".join(parts), "-o", "%N"],
+                            timeout=PARTITION_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 — SlurmUnavailable(없음·타임아웃) 포함
+        return [], "sinfo_failed"
+    if not getattr(r, "ok", False):
+        return [], "sinfo_failed"
+    nodes: list[str] = []
+    for ln in (r.stdout or "").splitlines():            # -N 이라 한 줄에 노드 하나(파티션마다 반복)
+        n = ln.strip()
+        if n and n not in nodes:
+            nodes.append(n)
+    with _LOCK:
+        _PARTITIONS[key] = (now + PARTITION_TTL_S, nodes)
+    return list(nodes), (None if nodes else "no_partition_nodes")
 
 
 def _fetch(url: str, paths, token: str | None, timeout: float) -> tuple[dict | None, str | None]:
@@ -426,10 +477,14 @@ def check_script(script: str, home: str, target_nodes, *, skip_reason: str | Non
     `shared_missing`·`shared_not_executable`·`missing`({노드: [경로]})·`not_executable`({노드: [경로]})·
     `unknown`({노드|"control": 사유})·`skipped`(노드 확인을 건너뛴 사유). 꺼져 있으면 summary 는 None.
     **예외를 올리지 않는다** — 실패하면 경고 없이 `skipped="error"`.
+
+    `target_nodes` 는 노드 목록이거나 `() -> (노드 목록, 비었을 때 사유)` 함수다. 함수면 **노드에 물을
+    경로가 있을 때만** 부른다(이스케이프 경로의 sinfo 를 인터프리터가 없는 제출에서는 아예 안 쓰려고).
     """
     if not enabled():
         return {"warnings": [], "summary": None}
-    nodes = [n for n in (target_nodes or []) if n][:MAX_NODES]
+    lazy = callable(target_nodes)
+    nodes = [] if lazy else [n for n in (target_nodes or []) if n][:MAX_NODES]
     summary: dict = {"candidates": [], "nodes": nodes, "node_local": [], "shared_missing": [],
                      "shared_not_executable": [], "missing": {}, "not_executable": {},
                      "unknown": {}, "skipped": None}
@@ -458,6 +513,11 @@ def check_script(script: str, home: str, target_nodes, *, skip_reason: str | Non
         summary["node_local"] = list(by_node_path)
         if not by_node_path:
             return {"warnings": warnings, "summary": summary}
+        if lazy:
+            got, why = target_nodes()
+            nodes = [n for n in (got or []) if n][:MAX_NODES]
+            summary["nodes"] = nodes
+            skip_reason = why or skip_reason
         if not nodes:
             summary["skipped"] = skip_reason or "no_target_nodes"
             return {"warnings": warnings, "summary": summary}

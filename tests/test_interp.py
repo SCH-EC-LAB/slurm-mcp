@@ -20,6 +20,7 @@ import urllib.parse
 import pytest
 
 from slurm_mcp import interp
+from slurm_mcp.slurmcmd import CmdResult, SlurmUnavailable
 
 HOME = "/home/u"
 
@@ -449,19 +450,131 @@ def test_real_submission_is_never_blocked(srv, probe, venv310, fake_sbatch):
     assert r["note"].startswith("인터프리터 확인 경고 1건")
 
 
-def test_escape_dry_run_warns_on_shared_missing_and_skips_nodes(srv, probe, venv310, fs):
+@pytest.fixture
+def sinfo(srv, monkeypatch):
+    """이스케이프 경로의 파티션 → 노드 가짜(`sinfo -h -N -p <…> -o %N`). 노드는 파티션마다 한 줄씩
+    반복해서 나온다(-N 의 실제 모양). fail="unavailable"|"rc" 면 그 방식으로 실패한다."""
+    st = {"parts": {"a6000": ["gpu-local-01"], "pro6000": ["gpu-local-02"],
+                    "local": ["gpu-local-01", "gpu-local-02"]},
+          "fail": None, "calls": []}
+
+    def fake_run(binary, args, **kw):
+        assert binary == "sinfo", binary                           # 이스케이프 경로는 sinfo 만 부른다
+        st["calls"].append({"args": list(args), "timeout": kw.get("timeout")})
+        if st["fail"] == "unavailable":
+            raise SlurmUnavailable("'sinfo' 가 5.0s 안에 응답하지 않음")
+        if st["fail"] == "rc":
+            return CmdResult(1, "", "sinfo: error: Unable to contact slurm controller")
+        parts = args[args.index("-p") + 1].split(",")
+        return CmdResult(0, "".join(f"{n}\n" for p in parts for n in st["parts"].get(p, [])), "")
+    monkeypatch.setattr(srv, "run", fake_run)
+    return st
+
+
+def test_escape_dry_run_checks_the_partition_nodes(srv, probe, sinfo, venv310, fs):
+    """🔴 partition= 로 낸 잡도 두뇌 경로와 같은 확인을 받는다 — 소속 노드는 sinfo 로 얻는다."""
     _two_nodes(probe)
     gone = str(fs["home"] / "u" / "old" / "bin" / "python3")
     r = srv.submit_job(command=f"{gone} a.py && {venv310} b.py", partition="pro6000", gpus=1,
                        dry_run=True)
     assert any("어느 노드에 배치돼도" in w for w in r["warnings"]), r["warnings"]
-    assert r["note"].startswith("인터프리터 확인 경고 1건")
-    assert probe["calls"] == []                                        # 소속 노드를 몰라 안 묻는다
+    assert any("gpu-local-02 에는 python3.12 만 있습니다" in w for w in r["warnings"]), r["warnings"]
+    assert r["note"].startswith("인터프리터 확인 경고 2건")
+    assert sinfo["calls"] == [{"args": ["-h", "-N", "-p", "pro6000", "-o", "%N"],
+                               "timeout": interp.PARTITION_TIMEOUT_S}]
+    assert [urllib.parse.urlparse(c["url"]).hostname for c in probe["calls"]] == ["gpu-local-02"]
     ev = _placement_events()[-1]
     assert ev["path"] == "escape"
-    assert ev["interp_check"]["shared_missing"] == [gone]
-    assert ev["interp_check"]["node_local"] == ["/usr/bin/python3.10"]
-    assert ev["interp_check"]["skipped"] == "escape_no_partition_nodes"
+    s = ev["interp_check"]
+    assert s == r["interp_check"]                                     # 응답과 이벤트가 같은 요약
+    assert s["shared_missing"] == [gone] and s["node_local"] == ["/usr/bin/python3.10"]
+    assert s["nodes"] == ["gpu-local-02"] and s["missing"] == {"gpu-local-02": [venv310]}
+    assert s["skipped"] is None
+
+
+def test_escape_and_brain_summaries_have_the_same_shape(srv, probe, sinfo, venv310):
+    _two_nodes(probe)
+    esc = srv.submit_job(command=f"{venv310} t.py", partition="pro6000", gpus=1, dry_run=True)
+    brain = srv.submit_job(command=f"{venv310} t.py", gpu="pro6000", gpus=1, dry_run=True)
+    assert set(esc["interp_check"]) == set(brain["interp_check"])
+    for k in ("nodes", "missing", "node_local", "unknown", "skipped"):
+        assert esc["interp_check"][k] == brain["interp_check"][k], k
+    assert esc["warnings"][-1] == brain["warnings"][-1]              # 같은 경고 문장
+
+
+def test_escape_comma_partitions_are_a_union(srv, probe, sinfo, venv310):
+    _two_nodes(probe)
+    r = srv.submit_job(command=f"{venv310} t.py", partition="local,a6000", gpus=1, dry_run=True)
+    assert sinfo["calls"][0]["args"][3] == "local,a6000"
+    assert r["interp_check"]["nodes"] == ["gpu-local-01", "gpu-local-02"]   # 중복(gpu-local-01) 제거
+    assert r["interp_check"]["missing"] == {"gpu-local-02": [venv310]}
+    assert sorted(urllib.parse.urlparse(c["url"]).hostname for c in probe["calls"]) == \
+        ["gpu-local-01", "gpu-local-02"]
+
+
+def test_escape_uses_the_scripts_partition(srv, probe, sinfo, venv310):
+    """스크립트의 --partition 이 이긴다(render) — 실제로 나갈 파티션의 노드에 묻는다."""
+    _two_nodes(probe)
+    script = f"#!/bin/bash\n#SBATCH --partition=pro6000\n{venv310} t.py\n"
+    r = srv.submit_job(script=script, partition="a6000", gpus=1, dry_run=True)
+    assert sinfo["calls"][0]["args"][3] == "pro6000"
+    assert r["interp_check"]["nodes"] == ["gpu-local-02"]
+
+
+@pytest.mark.parametrize("mode", ["unavailable", "rc"])
+def test_escape_sinfo_failure_skips_nodes_with_its_own_reason(srv, probe, sinfo, venv310, mode):
+    _two_nodes(probe)
+    sinfo["fail"] = mode
+    r = srv.submit_job(command=f"{venv310} t.py", partition="pro6000", gpus=1, dry_run=True)
+    assert "error" not in r and probe["calls"] == []
+    assert r["interp_check"]["skipped"] == "sinfo_failed" and r["interp_check"]["nodes"] == []
+    assert not any("인터프리터" in w for w in r["warnings"]) and r["note"].startswith("dry_run")
+    assert _placement_events()[-1]["interp_check"]["skipped"] == "sinfo_failed"
+
+
+def test_escape_without_interpreters_never_calls_sinfo(srv, probe, sinfo, fake_sbatch):
+    """노드에 물을 경로가 없으면 sinfo 도 없다 — 인터프리터가 없는 제출의 비용은 0 이다."""
+    srv.submit_job(command="hostname", partition="pro6000", gpus=1, dry_run=True)
+    assert srv.submit_job(command="python t.py", partition="pro6000", gpus=1)["submitted"]
+    assert sinfo["calls"] == [] and probe["calls"] == []
+
+
+# ── 파티션 → 노드(순수에 가깝게 — runner 를 넘긴다) ────────────────────────────────
+
+def _runner(out="gpu-local-01\n", rc=0, raises=None):
+    calls = []
+
+    def run(binary, args, **kw):
+        calls.append((binary, list(args), kw))
+        if raises is not None:
+            raise raises
+        return CmdResult(rc, out, "" if rc == 0 else "sinfo: error")
+    return run, calls
+
+
+def test_partition_nodes_parses_dedupes_and_caches():
+    run, calls = _runner("gpu-local-01\ngpu-local-02\ngpu-local-01\n\n")
+    got = interp.partition_nodes(" local, a6000,local ", runner=run, now=100.0)
+    assert got == (["gpu-local-01", "gpu-local-02"], None)
+    assert calls == [("sinfo", ["-h", "-N", "-p", "local,a6000", "-o", "%N"],
+                      {"timeout": interp.PARTITION_TIMEOUT_S})]
+    assert interp.partition_nodes("a6000,local", runner=run, now=159.0)[0] == ["gpu-local-01", "gpu-local-02"]
+    assert len(calls) == 1                                            # 순서만 다른 같은 집합 — 캐시
+    interp.partition_nodes("local,a6000", runner=run, now=161.0)
+    assert len(calls) == 2                                            # 60초 지나면 다시 묻는다
+
+
+def test_partition_nodes_failures_are_reported_and_not_cached():
+    run, calls = _runner(raises=SlurmUnavailable("sinfo 없음"))
+    assert interp.partition_nodes("pro6000", runner=run, now=0.0) == ([], "sinfo_failed")
+    assert interp.partition_nodes("pro6000", runner=run, now=1.0) == ([], "sinfo_failed")
+    assert len(calls) == 2                                            # 실패는 캐시하지 않는다
+    run, calls = _runner(rc=1)
+    assert interp.partition_nodes("pro6000", runner=run, now=0.0) == ([], "sinfo_failed")
+    run, calls = _runner(out="")
+    assert interp.partition_nodes("없는파티션", runner=run, now=0.0) == ([], "no_partition_nodes")
+    run, calls = _runner()
+    assert interp.partition_nodes(" , ", runner=run) == ([], "no_partition") and calls == []
 
 
 def test_clean_script_adds_nothing(srv, probe):
