@@ -280,3 +280,47 @@ def test_guard_regex_holes_found_by_corpus():
     for ok in ("echo ${CUDA_VISIBLE_DEVICES}", "echo $CUDA_VISIBLE_DEVICES",
                "shred -u scratch/tmp.bin"):
         assert not submit.render(submit.SubmitSpec(command=ok), HOME).rejected, ok
+
+
+# ── 0.4.3: 따옴표로 감싼 경로도 같은 판정(2026-09-29 실측 — 0.4.2 는 `rm -rf '/'` 를 통과시켰다) ──────────
+import pytest  # noqa: E402
+
+QUOTED_DANGER = [
+    "rm -rf '/'", 'rm -rf "/"', "rm -rf '/data'", 'rm -rf "/data"/*', "rm -rf '/data'/*",
+    'rm -rf "$HOME"', 'rm -rf "${HOME}"', "rm -rf ${HOME}/", "rm -rf $'/'", "rm -rf \\/",
+    "find '/data' -delete", "find \"/home\" -exec rm {} +", "shred '/etc/hosts'",
+    "rm -r --no-preserve-root '/'", "env 'CUDA_VISIBLE_DEVICES'=1 python x.py",
+]
+
+
+@pytest.mark.parametrize("cmd", QUOTED_DANGER)
+def test_quoted_destructive_paths_are_rejected(cmd):
+    assert submit.render(_spec(command=cmd, time="0:10:00"), HOME).rejected, cmd
+
+
+@pytest.mark.parametrize("cmd", [
+    "rm -rf './out'", 'rm -rf "$TMPDIR/x"', "rm -f 'tmp_ckpt.bin' && python train.py",
+    "echo 'done'", 'python train.py --out "/data/results"', "rm -rf \"build\"",
+])
+def test_quoted_benign_commands_still_pass(cmd):
+    assert not submit.render(_spec(command=cmd, time="0:10:00"), HOME).rejected, cmd
+
+
+@pytest.mark.parametrize("plain,quoted", [
+    ("rm -rf /", "rm -rf '/'"), ("rm -rf /data/*", "rm -rf '/data'/*"), ("rm -rf $HOME", 'rm -rf "$HOME"'),
+    ("rm -rf ./out", "rm -rf './out'"), ("rm -rf $TMPDIR/x", 'rm -rf "$TMPDIR/x"'),
+    ("find /data -delete", "find '/data' -delete"), ("shred /etc/hosts", "shred \"/etc/hosts\""),
+])
+def test_quoting_does_not_change_the_verdict(plain, quoted):
+    a = submit.render(_spec(command=plain, time="0:10:00"), HOME).rejected
+    b = submit.render(_spec(command=quoted, time="0:10:00"), HOME).rejected
+    assert a == b, (plain, quoted)
+
+
+def test_scan_copy_is_not_what_gets_submitted():
+    rr = submit.render(_spec(command="echo 'a b' \"c\"", time="0:10:00"), HOME)
+    assert not rr.rejected and "echo 'a b' \"c\"" in rr.script
+
+
+def test_shell_unquoted_helper():
+    assert submit.shell_unquoted("rm -rf '/' \"${HOME}\" $'/x' \\/data") == "rm -rf / $HOME /x /data"
