@@ -20,6 +20,8 @@ v0.3(2026-09-17) 확장: 잡 안에서 도는 유휴 반납 감시자(`idle_watc
 같은 파일에 append 한다. 감시자는 노드에서 패키지 없이 파일 하나로 돌기 때문에 이 모듈을
 import 하지 못하고 화이트리스트 사본을 들고 다닌다(어긋나면 테스트가 잡는다).
 
+- `idle_watch_started` — 잡 cgroup 을 찾아 감시를 시작했다(0.4.4). 커버리지를 세는 근거 — 이게 없으면
+  「붙었는데 조건을 안 맞았다」와 「안 붙었다」가 구별되지 않는다.
 - `idle_warn` — 세 조건이 `minutes` 분 연속 성립해 유휴로 판정. 잡 stdout 에도 경고 한 줄.
 - `idle_cancel` — 정책이 `cancel` 일 때, **scancel 을 부르기 전에** 남긴다(죽은 뒤에는 못 남긴다).
 - `idle_watch_disabled` — 감시를 포기했다. `idle_reason` 에 사유(`no_cgroup`·`nvidia_smi_failed`).

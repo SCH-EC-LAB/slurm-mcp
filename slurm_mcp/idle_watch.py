@@ -627,6 +627,10 @@ def main(argv=None, *, run=subprocess.run, sleep=time.sleep, now=time.time,
               file=err)
         return 0
     job_cgroup = found[0]
+    # 부착 기록(0.4.4) — 경고·취소·포기만 남기면 「붙었는데 조건을 안 맞았다」와 「안 붙었다」가 로그상 같다.
+    # 감시 커버리지(도구 경유 잡 중 감시자가 실제로 돈 잡)를 세려면 시작을 한 줄 남겨야 한다.
+    emit(cfg, "idle_watch_started", err=err, idle_minutes=cfg.minutes, samples=0,
+         action=cfg.action, policy=_policy_fields(cfg))
 
     tracker = Tracker(needed=samples_needed(cfg.minutes, cfg.every))
     prev_cpu = read_cpu_usage_s(job_cgroup)   # 첫 표본은 기준선만 잡는다(판정하지 않음)

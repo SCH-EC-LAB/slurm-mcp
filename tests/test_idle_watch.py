@@ -330,6 +330,30 @@ def test_main_without_job_cgroup_disables_and_returns_zero(tmp_path, capsys):
     assert ev[0]["job_id"] == "1409" and ev[0]["call_id"] == "c1"
 
 
+def test_main_records_start_once_with_job_and_policy(tmp_path):
+    """부착 기록(0.4.4): 잡 cgroup 을 찾으면 표본보다 먼저 한 줄 — 경고가 없어도 「붙었다」가 남는다."""
+    shared = tmp_path / "shared" / "tester.jsonl"
+    rc, calls = _run_main(tmp_path, action="warn", samples=1, shared=shared)
+    assert rc == 0
+    ev = _events(tmp_path / "decisions.jsonl")
+    assert [e["event"] for e in ev] == ["idle_watch_started"]
+    e = ev[0]
+    assert e["job_id"] == "1409" and e["call_id"] == "c1" and e["path"] == "watchdog"
+    assert e["samples"] == 0 and e["idle_minutes"] == 2 and e["action"] == "warn"
+    assert e["policy"] == {"minutes": 2, "util_thr": 5.0, "cpu_thr_s": 2.0, "every": 60, "grace": 120}
+    rows = _events(shared)                                    # 공유 사본에도 — 남의 계정 커버리지를 세는 근거
+    assert [r["event"] for r in rows] == ["idle_watch_started"] and rows[0]["job_id"] == "1409"
+    assert "policy" not in rows[0]
+
+
+def test_main_without_cgroup_does_not_record_start(tmp_path):
+    proc = tmp_path / "self_cgroup"
+    proc.write_text("0::/user.slice/user-1000.slice\n", encoding="utf-8")
+    iw.main(_argv(tmp_path), run=_runner([]), sleep=lambda s: None,
+            proc_cgroup_path=str(proc), cgroup_root=str(tmp_path / "cg"))
+    assert [e["event"] for e in _events(tmp_path / "decisions.jsonl")] == ["idle_watch_disabled"]
+
+
 def test_main_job_id_mismatch_disables(tmp_path):
     proc = tmp_path / "self_cgroup"
     proc.write_text("0::/system.slice/slurmstepd.scope/job_999/step_batch\n", encoding="utf-8")
@@ -366,8 +390,8 @@ def test_main_warns_after_streak_and_keeps_watching(tmp_path, capsys):
     rc, calls = _run_main(tmp_path, action="warn", samples=4)
     assert rc == 0
     ev = _events(tmp_path / "decisions.jsonl")
-    assert [e["event"] for e in ev] == ["idle_warn"]          # 4표본이어도 한 번만
-    e = ev[0]
+    assert [e["event"] for e in ev] == ["idle_watch_started", "idle_warn"]   # 4표본이어도 경고는 한 번만
+    e = ev[1]
     assert e["idle_minutes"] == 2 and e["samples"] == 2 and e["action"] == "warn"
     assert e["gpu_uuids"] == [] and e["util_last"] is None and e["fb_mib"] == 0
     assert e["cpu_delta_s_last"] == 0.0 and e["path"] == "watchdog"
@@ -391,8 +415,8 @@ def test_main_cancel_order_event_then_term_then_grace_then_scancel(tmp_path, cap
     assert rc == 0
     ev = _events(tmp_path / "decisions.jsonl")
     # 죽이기 **전에** 기록한다 — scancel 뒤에는 남길 기회가 없다.
-    assert [e["event"] for e in ev] == ["idle_warn", "idle_cancel"]
-    assert ev[1]["action"] == "cancel" and ev[1]["n_targets"] == 2
+    assert [e["event"] for e in ev] == ["idle_watch_started", "idle_warn", "idle_cancel"]
+    assert ev[2]["action"] == "cancel" and ev[2]["n_targets"] == 2
     tail = [c for c in calls
             if c.startswith(("kill:", "sigign:")) or c in ("scancel", "sleep:120")]
     # 신호 무시는 **kill 직전**에 건다(그 전에는 걸지 않는다 — 정상 종료 잡에 지연이 붙는다)
@@ -417,7 +441,7 @@ def test_main_dry_run_records_but_does_not_scancel(tmp_path):
             cgroup_root=str(_cgroup_tree(tmp_path, scope=scope)),
             proc_root=str(tmp_path / "proc"), max_samples=2)
     ev = _events(tmp_path / "decisions.jsonl")
-    assert [e["event"] for e in ev] == ["idle_warn", "idle_cancel"]
+    assert [e["event"] for e in ev] == ["idle_watch_started", "idle_warn", "idle_cancel"]
     assert all(e["dry_run"] is True for e in ev)
     assert "scancel" not in calls
 
@@ -428,15 +452,15 @@ def test_main_busy_gpu_never_warns(tmp_path):
     procdir.mkdir(parents=True)
     (procdir / "cgroup").write_text(A6000_CGROUP, encoding="utf-8")
     _run_main(tmp_path, action="cancel", samples=6, apps=apps, util=f"{UUID_A}, 91")
-    assert not (tmp_path / "decisions.jsonl").exists()
+    assert [e["event"] for e in _events(tmp_path / "decisions.jsonl")] == ["idle_watch_started"]
 
 
 def test_main_disables_after_five_nvidia_smi_failures(tmp_path, capsys):
     rc, calls = _run_main(tmp_path, samples=9, fail=True)
     assert rc == 0
     ev = _events(tmp_path / "decisions.jsonl")
-    assert [e["event"] for e in ev] == ["idle_watch_disabled"]
-    assert ev[0]["idle_reason"] == "nvidia_smi_failed" and ev[0]["samples"] == 5
+    assert [e["event"] for e in ev] == ["idle_watch_started", "idle_watch_disabled"]
+    assert ev[1]["idle_reason"] == "nvidia_smi_failed" and ev[1]["samples"] == 5
     assert "감시를 끕니다" in capsys.readouterr().err
 
 
@@ -444,9 +468,9 @@ def test_main_writes_shared_copy_with_whitelist_only(tmp_path):
     shared = tmp_path / "shared" / "tester.jsonl"
     _run_main(tmp_path, action="warn", samples=2, shared=shared)
     rows = _events(shared)
-    assert len(rows) == 1 and rows[0]["event"] == "idle_warn"
-    assert "policy" not in rows[0]                            # 화이트리스트 밖은 나가지 않는다
-    assert rows[0]["user"] == "tester" and rows[0]["idle_minutes"] == 2
+    assert [r["event"] for r in rows] == ["idle_watch_started", "idle_warn"]
+    assert all("policy" not in r for r in rows)               # 화이트리스트 밖은 나가지 않는다
+    assert rows[1]["user"] == "tester" and rows[1]["idle_minutes"] == 2
     assert oct(shared.stat().st_mode & 0o777) == "0o644"      # 수집자가 읽어야 한다
 
 
@@ -462,7 +486,8 @@ def test_main_stops_quietly_when_job_cgroup_disappears(tmp_path):
 
     rc = iw.main(_argv(tmp_path), run=_runner([]), sleep=sleep, cpu_self=lambda: 0.0,
                  proc_cgroup_path=str(proc), cgroup_root=str(root), max_samples=5)
-    assert rc == 0 and not (tmp_path / "decisions.jsonl").exists()
+    assert rc == 0
+    assert [e["event"] for e in _events(tmp_path / "decisions.jsonl")] == ["idle_watch_started"]
 
 
 def test_shared_copy_stays_readable_under_a_strict_umask(tmp_path):
