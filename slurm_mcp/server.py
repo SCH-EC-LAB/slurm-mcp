@@ -372,6 +372,9 @@ NOTICE_MARKER = "idle_notices_seen"
 NOTICE_MAX = 5
 _IDLE_EVENT_FIELDS = ("ts", "event", "idle_minutes", "action", "idle_reason")
 _NOTICE_FIELDS = ("ts", "event", "job_id", "job_name", "idle_minutes", "action", "idle_reason")
+#: 알림으로 올리지 않는 감시자 이벤트. `idle_watch_started`(0.4.4)는 잡마다 하나씩 생기는 부착 기록이라
+#: 알림으로 띄우면 제출할 때마다 소음이 된다 — `get_job_status` 의 `idle_events` 에는 그대로 남는다.
+_NOTICE_SKIP = ("idle_watch_started",)
 
 
 def _idle_records() -> list[dict]:
@@ -417,7 +420,8 @@ def _notices() -> list:
             seen = marker.read_text(encoding="utf-8").strip()
         except OSError:
             seen = ""
-        fresh = [r for r in _idle_records() if str(r.get("ts", "")) > seen]
+        fresh = [r for r in _idle_records()
+                 if str(r.get("ts", "")) > seen and r.get("event") not in _NOTICE_SKIP]
         if not fresh:
             return []
         newest = max(str(r.get("ts", "")) for r in fresh)

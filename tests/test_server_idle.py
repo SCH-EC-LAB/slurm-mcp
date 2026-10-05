@@ -216,6 +216,16 @@ def test_notices_are_delivered_once(no_slurm):
     assert [n["event"] for n in third["notices"]] == ["idle_cancel"]
 
 
+def test_watch_started_is_not_a_notice_but_stays_in_idle_events(no_slurm):
+    """0.4.4 부착 기록은 잡마다 생긴다 — 알림으로 띄우지 않고 `idle_events` 에만 남긴다."""
+    _write_events(_idle_event("2026-09-17T00:30:00+00:00", event="idle_watch_started"))
+    assert "notices" not in server.get_queue()
+    r = server.get_job_status("4242")
+    assert [e["event"] for e in r["idle_events"]] == ["idle_watch_started"]
+    _write_events(_idle_event("2026-09-17T01:00:00+00:00"))
+    assert [n["event"] for n in server.get_queue()["notices"]] == ["idle_warn"]   # 경고는 그대로 알린다
+
+
 def test_notices_ride_along_with_submit(home, idle_policy, cluster, fake_sbatch):
     idle_policy()
     _write_events(_idle_event("2026-09-17T03:00:00+00:00"))
