@@ -103,6 +103,33 @@ def test_all_full_has_meta_and_excluded_nodes(logdir, cluster):
     assert ev[0]["excluded_nodes"] == ["n-a"]   # 만실이 은폐 점유 때문임을 사후 판별할 수 있어야 한다
 
 
+def test_all_full_has_error_text(logdir, cluster):
+    # 0.4.6: all_full 응답에 error 가 없어서 에이전트가 「오류 없음」으로 보고했다(통제 비교 B 24건)
+    cluster([_node("n-a", "a6000", 0), _node("n-p", "pro6000", 0)])
+    r = server.submit_job(command="hostname", gpu="a6000", gpus=1, job_name="abx-t-4c")
+    assert r.get("all_full") is True and not r.get("submitted")
+    assert r["error"].startswith("제출하지 않음") and r["reason"] in r["error"]
+    assert "queue_if_full=True" in r["error"]
+
+
+def test_drained_target_returns_error_and_infeasible_event(logdir, cluster, fake_sbatch):
+    cluster([_node("n-a", "a6000", 1), _node("n-p", "pro6000", 1),
+             _node("n-r", "l40", 1, state="drain")])
+    r = server.submit_job(command="hostname", gpu="l40", gpus=1, job_name="abx-t-4d")
+    assert not r.get("submitted") and "error" in r and "drain" in r["error"]
+    assert r["placement"]["decision"] == "target_down"
+    ev = _events(logdir)
+    assert [e["event"] for e in ev] == ["infeasible"]
+    assert ev[0]["decision"] == "target_down" and ev[0]["requested_gpu"] == "l40"
+
+
+def test_drained_target_still_rejects_dangerous_script(logdir, cluster, fake_sbatch):
+    cluster([_node("n-a", "a6000", 1), _node("n-r", "l40", 1, state="drain")])
+    r = server.submit_job(command="rm -rf /", gpu="l40", gpus=1, job_name="abx-t-4e")
+    assert r.get("rejected") is True and not r.get("submitted")
+    assert [e["event"] for e in _events(logdir)] == ["infeasible", "rejected"]
+
+
 def test_infeasible_has_meta(logdir, cluster):
     cluster(BOTH_FREE())
     r = server.submit_job(command="hostname", gpu="a6000", gpus=3, job_name="abx-t-4b")

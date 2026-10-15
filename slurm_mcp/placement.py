@@ -233,6 +233,8 @@ def decide(
          - gpu="any": 어떤 타입이 선택되든 "아무거나 원한 것"이므로 failed_over
            는 항상 False, decision은 항상 "target".
          - 그 외: 선택된 타입이 gpu 자신이면 "target", 아니면 "failover".
+      3-1) gpu가 특정 타입이고 그 타입 노드가 전부 가동 중이 아니면(drain·down) target_down —
+         failover·큐 없이 반환(0.4.6).
       5) 못 찾으면:
          - queue_if_full=True → decision="queue"(partition=(p.partition_of(gpu) or p.any_partition)).
          - False → decision="none", reason에 후보별 busy/down 내역.
@@ -270,6 +272,19 @@ def decide(
     cap = max(per_type_max.values(), default=0)
     if gpus > cap:
         return _result("infeasible", reason=_capacity_reason(per_type_max, cap, gpus))
+
+    # 0.4.6: 지정한 타입의 노드가 **전부** 가동 중이 아니면(drain·down 등) failover 하지 않는다.
+    # failover 는 「사용 중」일 때의 대안이다 — 관리자가 빼 둔 노드를 「사용 중」이라 말하고 다른
+    # 카드로 옮기면 사용자는 원한 GPU 가 왜 안 됐는지 모른 채 다른 곳에서 돌게 된다(2026-10 통제
+    # 비교 MB03: DRAIN 된 l40 요청이 a6000·pro6000 으로 배치). 큐에 걸어도 영영 안 돈다.
+    if gpu != "any":
+        tnodes = [n for n in nodes if n.get("gpu_type") == gpu]
+        if tnodes and all(_is_down_state(n.get("state", "")) for n in tnodes):
+            states = ", ".join(f"{n.get('node')}={n.get('state') or '?'}" for n in tnodes)
+            return _result("target_down", reason=(
+                f"요청한 {gpu} 노드가 지금 배치 불가 상태다({states}) — 사용 중이 아니라 관리상 빠져 "
+                "있어서 다른 GPU 로 자동 failover 하지 않고 큐에도 걸지 않는다. 다른 GPU 를 써도 "
+                "되면 gpu='any' 나 그 타입을 지정해 다시 호출하라"))
 
     for t in candidates:
         for n in nodes:
