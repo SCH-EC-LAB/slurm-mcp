@@ -142,6 +142,11 @@ copy into it whatever you still want from the site defaults.
   `any_partition` (`local`) mean `any`; they do **not** widen the candidate set (use
   `failover_scope="all"` for that). A spelling that matches two types is rejected, not guessed.
   Decision logs keep the resolved name in `requested_gpu` and the original spelling in `gpu_alias`.
+- **A requested type whose nodes are all drained/down does not fail over** (0.4.6). Failover is
+  for *busy* GPUs; an administratively removed node is reported as an `error` with
+  `placement.decision="target_down"` instead of silently landing elsewhere or queueing forever.
+  Pass `gpu="any"` (or another type) if a different GPU is fine. `all_full` responses now also
+  carry an `error` string.
 
 ## Tools
 

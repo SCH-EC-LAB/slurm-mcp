@@ -100,7 +100,7 @@ def _base_payload(rr: submit.RenderResult, dry_run: bool) -> dict:
 
 
 def _guard_precheck(spec_kw: dict) -> tuple[submit.RenderResult, submit.SubmitSpec] | None:
-    """배치를 못 하는 결정(all_full·invalid·infeasible)에서도 위험 가드를 돌린다.
+    """배치를 못 하는 결정(all_full·invalid·infeasible·target_down)에서도 위험 가드를 돌린다.
 
     거부면 (RenderResult, SubmitSpec), 아니면 None. 위험 판정은 스크립트 본문만 보므로 파티션이
     정해지지 않아도(None) 같은 결과가 나온다. 사전 검사가 결정 응답을 깨면 안 되므로 예외는 삼킨다.
@@ -697,7 +697,11 @@ def get_job_log(job_id: str, stream: str = "out", tail_lines: int = 200) -> dict
                  "중이면 정책 순서로 자동 failover한다. gpu= 는 대소문자·띄어쓰기·NVIDIA/RTX "
                  "접두사·GRES 이름(예: A6000, RTX PRO 6000, rtxpro6000)을 받고, local·all 은 "
                  "any 와 같다(스코프 밖 GPU까지 넓히려면 failover_scope='all'). "
-                 "전부 차 있으면 제출하지 않고 알리며 "
+                 "gpu= 에는 사용자가 말한 GPU 이름을 그대로 넘겨라 — 비슷한 다른 이름(예: "
+                 "'rtx 6000' → 'RTX PRO 6000')으로 고쳐 넘기지 마라. 이 클러스터에 없는 이름이면 "
+                 "도구가 아는 이름 목록과 함께 거부하니 그 오류를 사용자에게 그대로 알려라. "
+                 "지정한 GPU 노드가 drain·down 이면 failover 하지 않고 오류로 돌려준다. "
+                 "전부 차 있으면 제출하지 않고 error 로 알리며 "
                  "queue_if_full=True면 큐 대기로 제출한다. command로 간단히 감싸거나 script로 "
                  "완전한 sbatch 스크립트를 넘길 수 있다. dry_run=True면 제출 없이 생성될 "
                  "스크립트+배치 결정을 먼저 반환하니 파괴적 제출 전에 확인하라. partition= 을 "
@@ -848,13 +852,14 @@ def submit_job(
     #      거부가 아니면 종전과 똑같이 진행한다. 결정 이벤트(all_full·infeasible)는 그대로 남기고 그 뒤에
     #      rejected 를 잇는다(정상 경로의 placement → rejected 와 같은 순서).
     pre = None
-    if plc["decision"] in ("invalid", "infeasible", "none"):
+    if plc["decision"] in ("invalid", "infeasible", "target_down", "none"):
         pre = _guard_precheck(dict(
             command=command, script=script, partition=plc.get("partition"), gpus=gpus, time=time,
             mem=mem, cpus=cpus, job_name=job_name, chdir=chdir, output=output, **extras))
 
-    # 5) 결정 분기.
-    if plc["decision"] in ("invalid", "infeasible"):
+    # 5) 결정 분기. target_down(0.4.6, 지정 타입 노드 전부 drain·down)은 invalid·infeasible 과 같은
+    #    「제출 안 함 + error」 경로다 — 이벤트도 같은 infeasible 에 decision 값으로 구분한다.
+    if plc["decision"] in ("invalid", "infeasible", "target_down"):
         _ev(t0, "infeasible", call_id=call_id, user=USER, path="brain",
                             requested_gpu=gpu, gpus=gpus, decision=plc["decision"],
                             reason=plc.get("reason"), excluded_nodes=excluded,
@@ -877,7 +882,10 @@ def submit_job(
         if pre is not None:
             return _guard_rejected(t0, call_id, pre, dry_run, plc=plc, occupancy=occupancy,
                                    avail=avail, gpu=gpu, gpus=gpus, all_full=True, extra=alias_out)
+        # error 도 싣는다(0.4.6) — 이전엔 reason 만 있어서 에이전트가 「오류 없음」으로 읽고 제출하지
+        # 않은 이유를 사용자에게 빠뜨렸다(2026-10 통제 비교 B 유형 도구 팔 all_full 24건).
         return {"all_full": True, "reason": plc["reason"], "occupancy": occupancy,
+                "error": f"제출하지 않음 — {plc['reason']}. 대기하려면 queue_if_full=True 로 다시 호출",
                 "availability_warnings": avail["warnings"],
                 "hint": "대기하려면 queue_if_full=True로 다시 호출", **alias_out}
 

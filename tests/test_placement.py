@@ -170,9 +170,9 @@ def test_any_expands_candidates_and_uses_selected_partition(policy):
 # ---- down 노드는 후보 제외 & none의 reason이 busy와 구분 ----
 
 def test_down_node_excluded_even_if_reports_free(policy):
-    # 다운 노드가 방어적으로 free>0을 보고해도 배치 후보에서 제외돼야 한다
+    # 다운 노드가 방어적으로 free>0을 보고해도 배치 후보에서 제외돼야 한다(any 경로)
     nodes = [_n("node-a", "a6000", 1, 1, state="down")]
-    r = _decide(gpu="a6000", gpus=1, nodes=nodes, queue_if_full=False)
+    r = _decide(gpu="any", gpus=1, nodes=nodes, queue_if_full=False)
     assert r["decision"] == "none"
     assert "다운" in r["reason"]
     assert "사용 중" not in r["reason"]
@@ -183,10 +183,60 @@ def test_none_reason_distinguishes_busy_from_down(policy):
         _n("node-a", "a6000", 1, 0, state="down"),
         _n("node-b", "pro6000", 2, 0, state="alloc"),
     ]
-    r = _decide(gpu="a6000", gpus=1, nodes=nodes, failover_scope="asan")
+    r = _decide(gpu="any", gpus=1, nodes=nodes, failover_scope="asan")
     assert r["decision"] == "none"
     assert "다운" in r["reason"]
     assert "사용 중" in r["reason"]
+
+
+# ---- 지정 타입 노드가 전부 drain·down → target_down(0.4.6): failover·큐 없음 ----
+
+def test_drained_target_does_not_fail_over(policy):
+    # 2026-10 통제 비교 MB03: DRAIN 된 l40 요청이 a6000 으로 failover 됐다
+    nodes = [
+        _n("node-a", "a6000", 1, 1),
+        _n("node-b", "pro6000", 2, 1),
+        _n("node-r", "l40", 3, 3, state="drain"),
+    ]
+    r = _decide(gpu="l40", gpus=1, nodes=nodes)
+    assert r["decision"] == "target_down"
+    assert r["partition"] is None and r["gpu_type"] is None and r["failed_over"] is False
+    assert "node-r=drain" in r["reason"] and "failover 하지 않" in r["reason"]
+
+
+def test_drained_target_not_queued(policy):
+    nodes = [_n("node-a", "a6000", 1, 0, state="alloc"), _n("node-r", "l40", 3, 0, state="drain")]
+    r = _decide(gpu="l40", gpus=1, nodes=nodes, queue_if_full=True)
+    assert r["decision"] == "target_down" and r["queued"] is False
+
+
+def test_down_target_without_failover_is_target_down(policy):
+    nodes = [_n("node-a", "a6000", 1, 1, state="down"), _n("node-b", "pro6000", 2, 1)]
+    r = _decide(gpu="a6000", gpus=1, nodes=nodes, allow_failover=False)
+    assert r["decision"] == "target_down"
+
+
+def test_partly_down_target_still_fails_over_when_busy(policy):
+    # 같은 타입 노드 중 하나라도 가동 중이면 「사용 중」이다 — 종전대로 failover
+    nodes = [
+        _n("node-a1", "a6000", 1, 0, state="alloc"),
+        _n("node-a2", "a6000", 1, 1, state="drain"),
+        _n("node-b", "pro6000", 2, 1),
+    ]
+    r = _decide(gpu="a6000", gpus=1, nodes=nodes)
+    assert r["decision"] == "failover" and r["gpu_type"] == "pro6000"
+
+
+def test_drained_type_skipped_for_any(policy):
+    nodes = [_n("node-r", "l40", 3, 3, state="drain"), _n("node-a", "a6000", 1, 1)]
+    r = _decide(gpu="any", gpus=1, nodes=nodes, failover_scope="all")
+    assert r["decision"] == "target" and r["gpu_type"] == "a6000"
+
+
+def test_infeasible_wins_over_target_down(policy):
+    nodes = [_n("node-r", "l40", 3, 3, state="drain")]
+    r = _decide(gpu="l40", gpus=4, nodes=nodes)
+    assert r["decision"] == "infeasible"
 
 
 # ---- invalid: gpus=0, 미지 gpu, 미지 scope ----

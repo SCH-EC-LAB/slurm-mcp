@@ -67,7 +67,11 @@ submit/cancel은 `destructiveHint` + `requiresUserInteraction`(Claude Code에서
 `failover_scope="asan"`에서 자동 failover 후보에서 빠진다 — `scope="all"`을 명시하거나
 `gpu="l40"`로 직접 지정할 때만 대상이 된다. L40에 배치될 잡이 `/data`를 참조하면 거부한다.
 
-**전 후보가 사용 중이면 제출하지 않고** `{all_full: True, occupancy, hint}`로 현황을
+**지정한 타입의 노드가 전부 drain·down이면 failover하지 않는다(0.4.6).** failover는 「사용 중」일
+때의 대안이라, 관리상 빠진 노드를 지정하면 다른 GPU로 옮기지도 큐에 걸지도 않고 `error`와
+`placement.decision="target_down"`으로 돌려준다. 다른 GPU를 써도 되면 `gpu="any"`나 그 타입을 지정한다.
+
+**전 후보가 사용 중이면 제출하지 않고** `{all_full: True, error, occupancy, hint}`로 현황을
 돌려준다 — 큐 대기는 사용자가 `queue_if_full=True`로 명시할 때만(PENDING 제출). 요청
 GPU 수가 단일 노드 물리 한계를 넘으면 `infeasible`로 거부한다(영구 PENDING 방지).
 
