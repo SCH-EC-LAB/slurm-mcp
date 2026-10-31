@@ -55,8 +55,12 @@ mcp = FastMCP(
 )
 
 READ = {"readOnlyHint": True}
-WRITE = {"readOnlyHint": False, "destructiveHint": True}
-CONFIRM = {"anthropic/requiresUserInteraction": True}
+# submit/cancel 의 매 호출 승인. Claude Code 는 requiresUserInteraction 을 사용자 allow-list 보다
+# 앞세워 창을 띄우므로, 끄려면 서버가 선언을 빼야 한다. SLURM_MCP_CONFIRM=0 이면 두 선언을 뺀다
+# (0.4.7, 기동 때 한 번 읽는다). dry_run·TOCTOU 재승인·파괴 패턴 거부·제한기는 이 값과 무관하다.
+CONFIRM_ON = os.environ.get("SLURM_MCP_CONFIRM", "").strip() != "0"
+WRITE = {"readOnlyHint": False, "destructiveHint": True} if CONFIRM_ON else {"readOnlyHint": False}
+CONFIRM = {"anthropic/requiresUserInteraction": True} if CONFIRM_ON else None
 
 # TOCTOU 재승인 캐시: dry_run 시점의 배치 결정을 프로세스(장수 stdio 세션)에 남겨,
 # dry_run=False 실제 제출 때 배치가 바뀌었으면 제출을 막고 재승인을 유도한다.

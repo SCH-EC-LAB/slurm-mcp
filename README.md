@@ -159,6 +159,12 @@ copy into it whatever you still want from the site defaults.
 | `submit_job` | write | Render an `sbatch` script and submit it as you |
 | `cancel_job` | write | Cancel your own job (ownership verified via `scontrol`) |
 
+The two write tools declare `destructiveHint` and `anthropic/requiresUserInteraction`, so Claude
+Code asks before every call, and a user allow-list does not suppress it. Set
+`SLURM_MCP_CONFIRM=0` in the server's `env` and restart the session to drop both declarations
+(0.4.7). Dry runs, TOCTOU re-approval, the destructive-pattern guard, the rate limit and the
+decision log are unaffected.
+
 `submit_job` picks the placement: it tries the GPU type you asked for, falls back through the
 policy order if that type is busy, and — when everything is full — tells you instead of
 queueing, unless you pass `queue_if_full=true`. `dry_run=true` returns the rendered script
