@@ -1,6 +1,6 @@
 [project]
 name = "slurm-mcp-server"
-version = "0.4.6"
+version = "0.4.7"
 description = "Per-user stdio MCP server that lets AI agents submit jobs to a Slurm cluster as the calling user - no privileged daemon, no service token"
 requires-python = ">=3.10"
 readme = "README.md"

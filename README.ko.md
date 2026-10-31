@@ -56,7 +56,9 @@ GRES 이름·파티션 이름도 그 타입으로 받는다 — `A6000`·`RTX PR
 가 남는다(공유 사본에는 나가지 않는다).
 
 submit/cancel은 `destructiveHint` + `requiresUserInteraction`(Claude Code에서 매 호출
-승인 유도). submit은 `--time` 미지정 시 기본값을 주입하고, 공유/시스템 경로 `rm -rf`
+승인 유도). Claude Code는 이 선언을 사용자 allow-list보다 앞세우므로 allow-list로는 창이 안 없어진다.
+끄려면 MCP 서버 설정의 `env`에 `SLURM_MCP_CONFIRM=0`을 넣고 세션을 다시 띄운다(0.4.7, 두 선언을 뺀다).
+dry_run·TOCTOU 재승인·파괴 패턴 거부·제한기·판정 로그는 그대로다. submit은 `--time` 미지정 시 기본값을 주입하고, 공유/시스템 경로 `rm -rf`
 등 파괴적 패턴은 거부한다(footgun 방지 — 보안 경계는 아님).
 
 ## 배치 두뇌 동작
@@ -303,6 +305,7 @@ claude mcp add slurm -- ssh 본인계정@control-호스트명 -- \
 | `SLURM_MCP_AGENT_IDLE_VRAM_PCT` | `5` | agent GPU를 idle로 볼 VRAM 사용률 임계(%). 이상이면 busy 취급 |
 | `SLURM_MCP_AGENT_TIMEOUT` | `1.5` | agent `:7777` HTTP 타임아웃(초) |
 | `SLURM_MCP_ALLOW_SLURM_ONLY` | (미설정=fail-closed) | `1`이면 agent 무응답/nvml 실패 노드를 Slurm 정보만으로 판정(SSH 점유 교차확인 포기) |
+| `SLURM_MCP_CONFIRM` | (미설정=켜짐) | `0`이면 submit/cancel의 `requiresUserInteraction`·`destructiveHint` 선언을 뺀다(매 호출 승인창 끔). 기동 때 읽는다 |
 | `SLURM_MCP_DECISIONS` | (미설정=켜짐) | `0`이면 판정 로그(`decisions.jsonl`) 기록 끔 |
 | `SLURM_MCP_DECISIONS_DIR` | `~/.slurm-mcp` | 판정 로그 디렉토리 재정의(주로 테스트용) |
 | `SLURM_MCP_INFLIGHT` | (미설정=켜짐) | `0`이면 자기 제출 기억(in-flight 장부) 끔 — 연달아 낸 잡이 아직 가용 현황에 안 보여도 보정하지 않는다 |
